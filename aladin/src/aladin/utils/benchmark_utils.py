@@ -1323,14 +1323,35 @@ class ICENTIASAMPLEData(ICENTIAData):
 
 class Data:
 
-    def __init__(self, name, folder, fraction=1.0):
+    def __init__(self, name, folder, fraction=1.0, exclude=None):
         self.folder = folder
         self.name = name
         self.classes = []
         self.class_mapper = {}
         self.fraction = fraction
         self.objs = self.get_data()
+        self.excluded = self.exclude_records(exclude)
         self.split_objs()
+
+    @staticmethod
+    def read_exclude_file(path):
+        """Record ids to leave out, one per line; lines starting with # are comments."""
+        with open(path) as f:
+            return [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+    def exclude_records(self, exclude):
+        """Drop records (e.g. those that overlap with the training data of a method). `exclude` is a list of
+        record ids or a path to a file with one id per line."""
+        if not exclude:
+            return []
+        ids = set(self.read_exclude_file(exclude) if isinstance(exclude, str) else exclude)
+        removed = [key for key in list(self.objs.keys()) if str(self.objs[key]["record"]) in ids or str(key) in ids]
+        for key in removed:
+            del self.objs[key]
+        missing = len(ids) - len(removed)
+        print(f"Excluded {len(removed)} records from {self.name}, {len(self.objs)} remain" +
+              (f" ({missing} ids in the exclusion list were not found)" if missing else ""))
+        return removed
 
     def get_data(self):
         objs = {}
@@ -1371,71 +1392,42 @@ class Data:
         return self.name
 
     def get_ludb(self):
-        dat = pickle.load(open('/data/ludb.pkl', 'rb'))
-        arrhythmia = pd.read_csv(os.path.join(self.folder, "ludb.csv"))
-
-        #print('Data db: ', np.unique([d['db'] for d in dat]))
+        """
+        Lobachevsky University Electrocardiography Database (LUDB, PhysioNet v1.0.1).
+        Expects the extracted PhysioNet archive at $benchmark_data/LUDB, i.e.
+        LUDB/RECORDS, LUDB/ludb.csv and LUDB/data/<id>.{hea,dat,ii,...}.
+        Lead II signal and lead II wave annotations are used (500 Hz, 10 s).
+        """
+        basefolder = os.environ.get('benchmark_data')
+        ludbfolder = os.path.join(basefolder, "LUDB")
+        records = np.loadtxt(os.path.join(ludbfolder, "RECORDS"), dtype=str)
+        metadata = pd.read_csv(os.path.join(ludbfolder, "ludb.csv")).fillna("")
 
         objs = {}
-        labels = []
 
         if self.fraction < 1.0:
-            dat = np.random.choice(dat, int(len(dat)*self.fraction), replace=False)
-            print("Fraction of data: ", len(dat))
+            records = np.random.choice(records, int(len(records)*self.fraction), replace=False)
+            print("Fraction of data: ", len(records))
 
-        for d in dat:
+        for record in records:
+            path = os.path.join(ludbfolder, record)
+            rec = wfdb.rdrecord(path, channel_names=["ii"])
+            sig = rec.p_signal[:, 0]
+            fs = rec.fs
 
-            recid = d["record"].split("/")[1]
-            diagnosisrow = arrhythmia[arrhythmia["ID"] == int(recid)]
-            diagnosisrow = diagnosisrow.fillna("")
-            rhythm = diagnosisrow["Rhythms"].values[0]
-            axis = diagnosisrow["Electric axis of the heart"].values[0]
-            conduction = diagnosisrow["Conduction abnormalities"].values[0]
-            extrasystoles = diagnosisrow["Extrasystolies"].values[0]
-            hypertrophies = diagnosisrow["Hypertrophies"].values[0]
-            pacing = diagnosisrow["Cardiac pacing"].values[0]
-            ischemia = diagnosisrow["Ischemia"].values[0]
+            ann = wfdb.rdann(path, "ii")
+            waves = {"p": [], "N": [], "t": []}
+            for i, symbol in enumerate(ann.symbol):
+                if symbol not in waves:
+                    continue
+                # each wave is annotated as '(' onset, peak symbol, ')' offset; a few
+                # (mostly paced) beats lack an onset or offset, fall back to the peak there
+                onset = ann.sample[i-1] if i > 0 and ann.symbol[i-1] == "(" else ann.sample[i]
+                offset = ann.sample[i+1] if i < len(ann.symbol)-1 and ann.symbol[i+1] == ")" else ann.sample[i]
+                if offset > onset:
+                    waves[symbol].append((onset, offset))
 
-            extrasystolessimple = ""
-            for line in extrasystoles.split("\n"):
-                if re.match(r'^Atrial extrasystole', extrasystoles):
-                    extrasystolessimple += "PAC, "
-                if re.match(r'^Ventricular extrasystole', extrasystoles):
-                    extrasystolessimple += "PVC, "
-
-            axis = re.sub(r'^Electric axis of the heart: ', '', axis)
-            if axis == "normal":
-                axis = ""
-            if axis == "vertical":
-                axis = "vertical axis deviation"
-            if axis == "horizontal":
-                axis = ""
-
-            ischemiasimple = ""
-            for line in ischemia.split("\n"):
-                if re.match(r'^Ischemia: inferior', ischemia):
-                    ischemiasimple += "Inferior Ischemia, "
-                if re.match(r'^Ischemia: posterior', ischemia):
-                    ischemiasimple += "Posterior Ischemia, "
-                if re.match(r'^Ischemia: lateral', ischemia):
-                    ischemiasimple += "Lateral Ischemia, "
-                if re.match(r'^Ischemia: apical', ischemia):
-                    ischemiasimple += "Apical Ischemia, "
-                if re.match(r'^Ischemia: septal', ischemia):
-                    ischemiasimple += "Septal Ischemia, "
-                if re.match(r'^Stemi:', ischemia):
-                    ischemiasimple += "STEMI, "
-                if re.match(r'{.nstemi}', ischemia):
-                    ischemiasimple += "NSTEMI, "
-
-            #print(rhythm, axis, conduction, extrasystoles, hypertrophies, pacing, ischemia)
-            diagnosis = rhythm + ", " + axis + ", " + conduction + ", " + extrasystolessimple + ", " + hypertrophies + ", " + pacing + ", " + ischemiasimple
-
-            pwaves = get_regions(d["segmentation"][0,:])
-            qrswaves = get_regions(d["segmentation"][1,:])
-            twaves = get_regions(d["segmentation"][2,:])
-
-
+            pwaves, qrswaves, twaves = waves["p"], waves["N"], waves["t"]
 
             ps = np.transpose(np.array([[k[0],(k[0]+k[1])//2,k[1]] for k in pwaves]))
             qrss = np.transpose(np.array([[k[0],(k[0]+k[1])//2,k[1]] for k in qrswaves]))
@@ -1448,22 +1440,74 @@ class Data:
             if len(ts) == 0:
                 ts = np.array([[],[],[]])
 
-            #get signal
-            obj = { "record": d["record"], 
-                    "signal": d["signalII"], 
-                    "fs":204.8, 
-                    "p": ps,
-                    "qrs": qrss, 
-                    "t": ts,
-                    "p_binary": d["segmentation"][0,:],
-                    "qrs_binary": d["segmentation"][1,:],
-                    "t_binary": d["segmentation"][2,:],
-                    "diagnosis": diagnosis,
-                    "labelregions": []
+            # LUDB only annotates the central part of each record (the first and last
+            # beats are left unannotated), so evaluation is restricted to the annotated span.
+            eval_range = [int(ann.sample[0])-1, int(ann.sample[-1])+1]
+
+            recid = int(os.path.basename(record))
+            row = metadata[metadata["ID"] == recid].iloc[0]
+            diagnosis = self.ludb_diagnosis(row)
+
+            obj = {"record": record,
+                "signal": sig,
+                "fs": fs,
+                "p": ps,
+                "qrs": qrss,
+                "t": ts,
+                "p_binary": regions_to_binary(pwaves, len(sig)),
+                "qrs_binary": regions_to_binary(qrswaves, len(sig)),
+                "t_binary": regions_to_binary(twaves, len(sig)),
+                "eval_range": eval_range,
+                "diagnosis": diagnosis,
+                "labelregions": [[diagnosis.split(", ")[0], 0, len(sig)]]
             }
-            objs[d["record"]] = obj
+            objs[record] = obj
 
         return objs
+
+    @staticmethod
+    def ludb_diagnosis(row):
+        """Flatten a ludb.csv row into a comma separated diagnosis string."""
+        def lines(column):
+            return [l.strip() for l in str(row[column]).split("\n") if l.strip()]
+
+        diagnoses = []
+
+        for rhythm in lines("Rhythms"):
+            diagnoses.append("Atrial flutter" if rhythm.startswith("Atrial flutter") else rhythm)
+
+        for axis in lines("Electric axis of the heart"):
+            axis = re.sub(r'^Electric axis of the heart: ', '', axis)
+            if axis == "vertical":
+                diagnoses.append("vertical axis deviation")
+            elif axis not in ["normal", "horizontal"]:
+                diagnoses.append(axis)
+
+        diagnoses += lines("Conduction abnormalities")
+
+        for extrasystole in lines("Extrasystolies"):
+            if extrasystole.startswith("Atrial extrasystole") and "PAC" not in diagnoses:
+                diagnoses.append("PAC")
+            if extrasystole.startswith("Ventricular extrasystole") and "PVC" not in diagnoses:
+                diagnoses.append("PVC")
+
+        diagnoses += lines("Hypertrophies")
+        diagnoses += lines("Cardiac pacing")
+
+        for ischemia in lines("Ischemia"):
+            m = re.match(r'^Ischemia: (\w+)', ischemia)
+            if m:
+                label = m.group(1).capitalize() + " Ischemia"
+            elif ischemia.startswith("Stemi:"):
+                label = "STEMI"
+            elif "nstemi" in ischemia.lower():
+                label = "NSTEMI"
+            else:
+                continue
+            if label not in diagnoses:
+                diagnoses.append(label)
+
+        return ", ".join(d.replace(",", "") for d in diagnoses)
 
     def get_stanford(self):
         basefolder = os.environ.get('benchmark_data')
@@ -1623,7 +1667,7 @@ class Data:
             if category == "AF" or category == "AFIB":
                 diagnosis = "AFIB/AFL"
             elif category == "AT":
-                diagnosis = "EAR"
+                diagnosis = "Atrial Tachycardia"
             elif category == "SB":
                 diagnosis = "BRADYCARDIA"
             elif category == "ST":
@@ -1631,7 +1675,12 @@ class Data:
             elif category == "SR":
                 diagnosis = "NSR"
             elif category == "VT":
-                diagnosis = "VT"
+                # the RDB "VT" records are Chapman "SVT" recordings (supraventricular tachycardia)
+                diagnosis = "SVT"
+            elif category == "SI":
+                diagnosis = "Sinus Arrhythmia"  # sinus irregularity
+            else:
+                raise ValueError(f"Unknown RDB record category '{category}' for record {record}")
 
             with open(annfile, 'r') as f:
                 anns = pd.read_csv(f)
@@ -1668,7 +1717,9 @@ class Data:
                 "qrs_binary": qrs_binary,
                 "t_binary": t_binary,
                 "diagnosis": diagnosis, 
-                "labelregions": labelregions
+                "labelregions": labelregions,
+                # SI0109 and SI0211 are the same Chapman recording (MUSE_20180114_131210_32000)
+                "patient": {"SI0211": "SI0109"}.get(record, record)
             }
 
             objs[record] = obj
@@ -1786,7 +1837,9 @@ class Data:
                 "qrs_binary": d["segmentation"][1,:],
                 "t_binary": d["segmentation"][2,:],
                 "diagnosis": diagnosis,
-                "labelregions": labelregions
+                "labelregions": labelregions,
+                # ICENTIA filenames are p<patient>_s<segment>; other sources have one record per patient
+                "patient": str(d.get("db", ""))+"/"+(str(d.get("filename", d["record"])).split("_")[0] if d.get("db") == "ICENTIA" else str(d.get("filename", d["record"])))
             }
 
             objs[d["record"]] = obj
@@ -1850,7 +1903,9 @@ class Data:
                 "qrs_binary": d["segmentation"][1,:],
                 "t_binary": d["segmentation"][2,:],
                 "diagnosis": diagnosis,
-                "labelregions": labelregions
+                "labelregions": labelregions,
+                # ICENTIA filenames are p<patient>_s<segment>; other sources have one record per patient
+                "patient": str(d.get("db", ""))+"/"+(str(d.get("filename", d["record"])).split("_")[0] if d.get("db") == "ICENTIA" else str(d.get("filename", d["record"])))
             }
 
             objs[d["record"]] = obj
@@ -2279,11 +2334,228 @@ class BaseBenchmark():
         self.trimleft = 0
         self.trimright = 0
 
+    def set_trim(self, obj, signal, fs):
+        self.trimleft = self.trim*fs
+        self.trimright = len(signal)-self.trim*fs
+        # datasets that are only partially annotated (e.g. LUDB) define the annotated span
+        if "eval_range" in obj:
+            self.trimleft = max(self.trimleft, obj["eval_range"][0])
+            self.trimright = min(self.trimright, obj["eval_range"][1])
+
     def initialize(self):
         return NotImplementedError
 
     def run(self):
         return NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Record-level summary metrics: per-wave IoU / boundary DSC (averaged
+    # over P, QRS and T into mIoU / mBDSC) and beat-level PR, QRS and QT
+    # interval absolute errors (MAE, in ms).
+    # ------------------------------------------------------------------
+    WAVES = ["p", "qrs", "t"]
+    INTERVALS = ["pr", "qrs", "qt"]
+
+    def summary_classes(self, obj, record):
+        """Conditions a record contributes to besides 'ALL'; overridden by per-class benchmarks."""
+        return []
+
+    def _summary_bucket(self, condition):
+        if not hasattr(self, "summary"):
+            self.summary = {}
+        if condition not in self.summary:
+            self.summary[condition] = {
+                "records": 0,
+                "iou": {w: [] for w in self.WAVES},
+                "bdsc": {w: [] for w in self.WAVES},
+                "intervals": {i: [] for i in self.INTERVALS},
+                "intervals_gt": {i: 0 for i in self.INTERVALS},
+            }
+        return self.summary[condition]
+
+    def _pred_regions_and_binary(self, pred, length, fs, isbinary):
+        if isbinary:
+            binary = np.asarray(proccess(np.asarray(pred, dtype=float), fs))
+            regions = get_regions(binary)
+        else:
+            regions = [(st, en) for (st, en) in np.asarray(pred).reshape(-1, 2) if not np.isnan(st) and not np.isnan(en)] if np.size(pred) > 0 else []
+            binary = regions_to_binary(regions, length)
+        binary = (np.asarray(binary)[:length] > 0).astype(int)
+        return regions, binary
+
+    @staticmethod
+    def _beat_intervals(p_regions, qrs_regions, t_regions):
+        """
+        Assign P and T waves to each QRS complex and return per-beat
+        (qrs_onset, qrs_offset, PR, QRS, QT) in samples (NaN when undefined).
+        A P wave belongs to a beat when its center lies between the previous QRS
+        offset and the QRS onset; a T wave when its center lies between the QRS
+        offset and the next QRS onset.
+        """
+        qrs_regions = sorted([(float(a), float(b)) for a, b in qrs_regions])
+        p_regions = sorted([(float(a), float(b)) for a, b in p_regions])
+        t_regions = sorted([(float(a), float(b)) for a, b in t_regions])
+        beats = []
+        for i, (q_on, q_off) in enumerate(qrs_regions):
+            prev_off = qrs_regions[i-1][1] if i > 0 else -np.inf
+            next_on = qrs_regions[i+1][0] if i < len(qrs_regions)-1 else np.inf
+            ps = [r for r in p_regions if prev_off <= (r[0]+r[1])/2 <= q_on]
+            ts = [r for r in t_regions if q_off <= (r[0]+r[1])/2 <= next_on]
+            p_on = ps[-1][0] if len(ps) > 0 else np.nan
+            t_off = ts[0][1] if len(ts) > 0 else np.nan
+            beats.append({"qrs_on": q_on, "qrs_off": q_off, "p_on": p_on, "t_off": t_off,
+                          "pr": q_on - p_on, "qrs": q_off - q_on, "qt": t_off - q_on})
+        return beats
+
+    def get_summary_metrics(self, obj, p, qrs, t, fs, isbinary, record=""):
+        length = len(obj["signal"])
+        lo, hi = int(self.trimleft), int(self.trimright)
+
+        preds = {}
+        result = {"iou": {}, "bdsc": {}, "intervals": {i: [] for i in self.INTERVALS}, "intervals_gt": {i: 0 for i in self.INTERVALS}}
+        for wave, pred in zip(self.WAVES, [p, qrs, t]):
+            regions, binary = self._pred_regions_and_binary(pred, length, fs, isbinary)
+            preds[wave] = regions
+            pb = binary[lo:hi]
+            gb = (np.asarray(obj[wave+"_binary"])[lo:hi] > 0).astype(int)
+            if np.sum(pb) == 0 and np.sum(gb) == 0:
+                # wave absent in both (e.g. P waves in AF): not informative, leave out
+                result["iou"][wave] = np.nan
+                result["bdsc"][wave] = np.nan
+                continue
+            intersection = np.sum(pb*gb)
+            result["iou"][wave] = intersection/(np.sum(pb)+np.sum(gb)-intersection)
+            _, bdice, _ = self.boundary_iou(gb, pb, tolerance=int(0.075*fs))
+            result["bdsc"][wave] = bdice
+
+        gt = {w: [(a, b) for a, b in zip(obj[w][0], obj[w][2]) if not np.isnan(a) and not np.isnan(b)] for w in self.WAVES}
+        gt_beats = self._beat_intervals(gt["p"], gt["qrs"], gt["t"])
+        pred_beats = self._beat_intervals(preds["p"], preds["qrs"], preds["t"])
+        pred_centers = np.array([(b["qrs_on"]+b["qrs_off"])/2 for b in pred_beats])
+
+        for beat in gt_beats:
+            if beat["qrs_on"] <= lo or beat["qrs_off"] >= hi:
+                continue
+            match = None
+            if len(pred_centers) > 0:
+                diff = np.abs(pred_centers - (beat["qrs_on"]+beat["qrs_off"])/2)
+                idx = int(np.argmin(diff))
+                if diff[idx] < 0.150*fs:
+                    match = pred_beats[idx]
+            for interval in self.INTERVALS:
+                if np.isnan(beat[interval]):
+                    continue
+                if interval == "pr" and beat["p_on"] <= lo:
+                    continue
+                if interval == "qt" and beat["t_off"] >= hi:
+                    continue
+                result["intervals_gt"][interval] += 1
+                if match is not None and not np.isnan(match[interval]):
+                    result["intervals"][interval].append(abs(match[interval]-beat[interval])/fs*1000)
+
+        conditions = list(self.summary_classes(obj, record))
+        if not hasattr(self, "per_record"):
+            self.per_record = []
+        row = {"record": record, "patient": obj.get("patient", record), "conditions": ";".join(conditions)}
+        for wave in self.WAVES:
+            row["iou_"+wave] = result["iou"][wave]
+            row["bdsc_"+wave] = result["bdsc"][wave]
+        for interval in self.INTERVALS:
+            row[interval+"_abs_err_sum"] = float(np.sum(result["intervals"][interval]))
+            row[interval+"_n"] = len(result["intervals"][interval])
+            row[interval+"_n_gt"] = result["intervals_gt"][interval]
+        self.per_record.append(row)
+
+        for condition in ["ALL"] + conditions:
+            bucket = self._summary_bucket(condition)
+            bucket["records"] += 1
+            for wave in self.WAVES:
+                bucket["iou"][wave].append(result["iou"][wave])
+                bucket["bdsc"][wave].append(result["bdsc"][wave])
+            for interval in self.INTERVALS:
+                bucket["intervals"][interval].extend(result["intervals"][interval])
+                bucket["intervals_gt"][interval] += result["intervals_gt"][interval]
+
+        return result
+
+    def aggregate_summary(self):
+        self.summary_aggregated = {}
+        for condition, bucket in getattr(self, "summary", {}).items():
+            iou = {w: np.nanmean(bucket["iou"][w]) if np.any(~np.isnan(bucket["iou"][w])) else np.nan for w in self.WAVES}
+            bdsc = {w: np.nanmean(bucket["bdsc"][w]) if np.any(~np.isnan(bucket["bdsc"][w])) else np.nan for w in self.WAVES}
+            agg = {
+                "records": bucket["records"],
+                "miou": np.nanmean(list(iou.values())) if np.any(~np.isnan(list(iou.values()))) else np.nan,
+                "mbdsc": np.nanmean(list(bdsc.values())) if np.any(~np.isnan(list(bdsc.values()))) else np.nan,
+                "iou": iou,
+                "bdsc": bdsc,
+            }
+            for interval in self.INTERVALS:
+                errs = bucket["intervals"][interval]
+                agg[interval+"_mae"] = float(np.mean(errs)) if len(errs) > 0 else np.nan
+                agg[interval+"_sd"] = float(np.std(errs)) if len(errs) > 0 else np.nan
+                agg[interval+"_n"] = len(errs)
+                agg[interval+"_n_gt"] = bucket["intervals_gt"][interval]
+            self.summary_aggregated[condition] = agg
+        return self.summary_aggregated
+
+    def summary_columns(self):
+        cols = ["Condition", "Records", "mIoU", "mBDSC"]
+        cols += ["IoU "+w.upper() for w in self.WAVES] + ["BDSC "+w.upper() for w in self.WAVES]
+        for interval in self.INTERVALS:
+            name = interval.upper()
+            cols += [name+" MAE", name+" SD", name+" N", name+" N GT"]
+        return cols
+
+    def summary_row(self, condition):
+        agg = self.summary_aggregated[condition]
+        pct = lambda v: str(np.round(v*1000)/10)
+        ms = lambda v: str(np.round(v*10)/10)
+        row = [condition, str(agg["records"]), pct(agg["miou"]), pct(agg["mbdsc"])]
+        row += [pct(agg["iou"][w]) for w in self.WAVES] + [pct(agg["bdsc"][w]) for w in self.WAVES]
+        for interval in self.INTERVALS:
+            row += [ms(agg[interval+"_mae"]), ms(agg[interval+"_sd"]), str(agg[interval+"_n"]), str(agg[interval+"_n_gt"])]
+        return row
+
+    def report_summary(self):
+        if not getattr(self, "summary_aggregated", None):
+            return
+        table = Table(title=self.data.get_name()+" Segmentation overlap (%) and interval MAE (ms)")
+        cols = ["Condition", "Records", "mIoU", "mBDSC", "PR MAE", "QRS MAE", "QT MAE"]
+        for col in cols:
+            table.add_column(col)
+        idx = [self.summary_columns().index(c) for c in cols]
+        conditions = ["ALL"] + sorted(c for c in self.summary_aggregated if c != "ALL")
+        for condition in conditions:
+            row = self.summary_row(condition)
+            table.add_row(*[row[i] for i in idx], style='bright_green')
+        Console().print(table)
+
+    def save_summary_to_csv(self):
+        basefolder = os.environ.get('benchmark_results')
+        filename = basefolder+"/delineation/summary_"+self.model.name+"_"+self.data.get_name()+".csv"
+        conditions = ["ALL"] + sorted(c for c in self.summary_aggregated if c != "ALL")
+        with open(filename, "w") as f:
+            f.write(",".join(self.summary_columns())+"\n")
+            for condition in conditions:
+                f.write(",".join(self.summary_row(condition))+"\n")
+        self.save_per_record_to_csv()
+        return filename
+
+    def save_per_record_to_csv(self):
+        """One row per record: per-wave IoU / boundary DSC and per-interval absolute-error sums and counts,
+        so that confidence intervals can be obtained by (patient-level) bootstrapping."""
+        import csv
+        basefolder = os.environ.get('benchmark_results')
+        filename = basefolder+"/delineation/per_record_"+self.model.name+"_"+self.data.get_name()+".csv"
+        rows = getattr(self, "per_record", [])
+        if len(rows) == 0:
+            return None
+        with open(filename, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+        return filename
        
 class DelineationBenchmark(BaseBenchmark):
 
@@ -2377,8 +2649,7 @@ class DelineationBenchmark(BaseBenchmark):
                 #self.certainties.append(1.0-np.mean(uncertainty))
                 self.kappas.append(obj["kappa"])
 
-            self.trimleft = self.trim*fs
-            self.trimright = len(signal)-self.trim*fs
+            self.set_trim(obj, signal, fs)
 
             if self.model.predict_abnorm:
                 qrs = self.merge_qrs(qrs, qrs_abnorm)
@@ -2387,6 +2658,7 @@ class DelineationBenchmark(BaseBenchmark):
             self.get_performance(obj, p, obj["p"], obj["p_binary"], fs, "p", isbinary=self.model.output_binary, record=record)
             self.get_performance(obj, qrs, obj["qrs"], obj["qrs_binary"], fs, "qrs", isbinary=self.model.output_binary, record=record)
             self.get_performance(obj, t, obj["t"], obj["t_binary"], fs, "t", isbinary=self.model.output_binary, record=record)
+            self.get_summary_metrics(obj, p, qrs, t, fs, self.model.output_binary, record=record)
 
             #print(str(obj["record"])+":")
             # self.get_performance(signal, p, obj["p"], obj["p_binary"], fs, "p", isbinary=self.model.output_binary, record=record)
@@ -2408,8 +2680,10 @@ class DelineationBenchmark(BaseBenchmark):
             #     self.plot(signal, p, qrs, t, uncertainty, isbinary=self.model.output_binary)
 
         self.aggregate()
+        self.aggregate_summary()
         self.save_macro_to_csv()
         self.save_macro_to_json()
+        self.save_summary_to_csv()
         #self.save_per_file_macro_to_csv("results/delineation/macro_per_file_"+self.model.name+"_"+self.data.get_name()+".csv")
         self.report()
         #self.results_to_barchart()
@@ -2457,8 +2731,7 @@ class DelineationBenchmark(BaseBenchmark):
                 #self.certainties.append(1.0-np.mean(uncertainty))
                 self.kappas.append(obj["kappa"])
 
-            self.trimleft = self.trim*fs
-            self.trimright = len(signal)-self.trim*fs
+            self.set_trim(obj, signal, fs)
 
             if self.model.predict_abnorm:
                 qrs = self.merge_qrs(qrs, qrs_abnorm)
@@ -2467,11 +2740,14 @@ class DelineationBenchmark(BaseBenchmark):
             self.get_performance(obj, p, obj["p"], obj["p_binary"], fs, "p", isbinary=self.model.output_binary, record=recordname)
             self.get_performance(obj, qrs, obj["qrs"], obj["qrs_binary"], fs, "qrs", isbinary=self.model.output_binary, record=recordname)
             self.get_performance(obj, t, obj["t"], obj["t_binary"], fs, "t", isbinary=self.model.output_binary, record=recordname)
+            self.get_summary_metrics(obj, p, qrs, t, fs, self.model.output_binary, record=recordname)
 
         #print(self.macros["p_onset"]["tp"], self.macros["p_onset"]["fp"], self.macros["p_onset"]["fn"])
         self.aggregate()
+        self.aggregate_summary()
         self.save_macro_to_csv()
         self.save_macro_to_json()
+        self.save_summary_to_csv()
         self.report()
 
     def aggregate(self):
@@ -2903,6 +3179,8 @@ class DelineationBenchmark(BaseBenchmark):
         console.print(table)
         print(self.to_latex(table))
 
+        self.report_summary()
+
     def get_tp_fp_fn(self, pred, true, fs, isnan=False):
         #filter out nans
         tp = 0
@@ -3065,6 +3343,10 @@ class DelineationBenchmark(BaseBenchmark):
                 "error_mean": np.round(self.sd_aggregated[fiducial]["mean"]*10000)/10,
                 "error_sd": np.round(self.sd_aggregated[fiducial]["sd"]*10000)/10
             }
+        if getattr(self, "summary_aggregated", None) and "ALL" in self.summary_aggregated:
+            cols = self.summary_columns()
+            row = self.summary_row("ALL")
+            data["summary"] = {col: (row[i] if col == "Condition" else float(row[i])) for i, col in enumerate(cols)}
 
         basefolder = os.environ.get('benchmark_results')
         filename = basefolder+"/delineation/macro_"+self.model.name+"_"+self.data.get_name()+"_["+date_compressed+"].json"
@@ -3227,8 +3509,7 @@ class PerClassBenchmark(DelineationBenchmark):
                     qrs_abnorm = None
                     p, qrs, t = res
 
-            self.trimleft = self.trim*fs
-            self.trimright = len(signal)-self.trim*fs
+            self.set_trim(obj, signal, fs)
 
             if self.model.predict_abnorm:
                 qrs = self.merge_qrs(qrs, qrs_abnorm)
@@ -3237,12 +3518,16 @@ class PerClassBenchmark(DelineationBenchmark):
             self.get_performance(obj, p, obj["p"], obj["p_binary"], fs, "p", isbinary=self.model.output_binary, record=record)
             self.get_performance(obj, qrs, obj["qrs"], obj["qrs_binary"], fs, "qrs", isbinary=self.model.output_binary, record=record)
             self.get_performance(obj, t, obj["t"], obj["t_binary"], fs, "t", isbinary=self.model.output_binary, record=record)
+            self.get_summary_metrics(obj, p, qrs, t, fs, self.model.output_binary, record=record)
 
         basefolder = os.environ.get('benchmark_results')
         self.aggregate()
+        self.aggregate_summary()
         self.report()
-        self.save_preds(basefolder+"/delineation/preds_"+self.model.name+".pkl")
+        self.report_summary()
+        self.save_preds(basefolder+"/delineation/preds_"+self.model.name+"_"+self.data.get_name()+".pkl")
         self.save_micro_to_csv(basefolder+"/delineation/micros_"+self.model.name+"_"+self.data.get_name()+".csv")
+        self.save_summary_to_csv()
 
         return results
 
@@ -3281,8 +3566,7 @@ class PerClassBenchmark(DelineationBenchmark):
                     hasafib = None
                     p, qrs, t = pred["p"], pred["qrs"], pred["t"]
 
-            self.trimleft = self.trim*fs
-            self.trimright = len(signal)-self.trim*fs
+            self.set_trim(obj, signal, fs)
 
             if self.model.predict_abnorm:
                 qrs = self.merge_qrs(qrs, qrs_abnorm)
@@ -3291,15 +3575,26 @@ class PerClassBenchmark(DelineationBenchmark):
             self.get_performance(obj, p, obj["p"], obj["p_binary"], fs, "p", isbinary=self.model.output_binary, record=recordname)
             self.get_performance(obj, qrs, obj["qrs"], obj["qrs_binary"], fs, "qrs", isbinary=self.model.output_binary, record=recordname)
             self.get_performance(obj, t, obj["t"], obj["t_binary"], fs, "t", isbinary=self.model.output_binary, record=recordname)
+            self.get_summary_metrics(obj, p, qrs, t, fs, self.model.output_binary, record=recordname)
 
         
         basefolder = os.environ.get('benchmark_results')
         self.aggregate()
+        self.aggregate_summary()
         self.report()
-        self.save_preds(basefolder+"/delineation/preds_"+self.model.name+".pkl")
+        self.report_summary()
+        self.save_preds(basefolder+"/delineation/preds_"+self.model.name+"_"+self.data.get_name()+".pkl")
         self.save_micro_to_csv(basefolder+"/delineation/micros_"+self.model.name+"_"+self.data.get_name()+".csv")
+        self.save_summary_to_csv()
 
         return results
+
+    def summary_classes(self, obj, record):
+        classes = []
+        for label in obj["labelregions"]:
+            if label[0] in self.classes and label[0] not in classes:
+                classes.append(label[0])
+        return classes
 
     def save_logits(self, obj, logits, fs):
         trim = self.trim*fs
@@ -3387,8 +3682,8 @@ class PerClassBenchmark(DelineationBenchmark):
 
         smooth = 1e-6
 
-        binary = binary[self.trimleft:self.trimright]
-        true_binary = true_binary[self.trimleft:self.trimright]
+        binary = binary[int(self.trimleft):int(self.trimright)]
+        true_binary = true_binary[int(self.trimleft):int(self.trimright)]
         
         intersection = np.sum(binary*true_binary)
         dice = (2*intersection)/(np.sum(binary)+np.sum(true_binary)+smooth)
@@ -3437,13 +3732,13 @@ class PerClassBenchmark(DelineationBenchmark):
                     off = all_true_offsets[i]
                     all_true_widths.append(((ons+off)/2, (off-ons)/fs))
 
-        all_true_onsets = [x for x in all_true_onsets if not np.isnan(x) and x > trim and x < len(sig)-trim]
-        all_true_centers = [x for x in all_true_centers if not np.isnan(x) and x > trim and x < len(sig)-trim]
-        all_true_offsets = [x for x in all_true_offsets if not np.isnan(x) and x > trim and x < len(sig)-trim]
+        all_true_onsets = [x for x in all_true_onsets if not np.isnan(x) and x > self.trimleft and x < self.trimright]
+        all_true_centers = [x for x in all_true_centers if not np.isnan(x) and x > self.trimleft and x < self.trimright]
+        all_true_offsets = [x for x in all_true_offsets if not np.isnan(x) and x > self.trimleft and x < self.trimright]
 
-        all_qrs_onsets = [x for x in obj["qrs"][0] if x > trim and x < len(sig)-trim]
-        all_qrs_centers = [x for x in obj["qrs"][1] if x > trim and x < len(sig)-trim]
-        all_qrs_offsets = [x for x in obj["qrs"][2] if x > trim and x < len(sig)-trim]
+        all_qrs_onsets = [x for x in obj["qrs"][0] if x > self.trimleft and x < self.trimright]
+        all_qrs_centers = [x for x in obj["qrs"][1] if x > self.trimleft and x < self.trimright]
+        all_qrs_offsets = [x for x in obj["qrs"][2] if x > self.trimleft and x < self.trimright]
 
         if key == "p":
             unique_classes = []
@@ -3697,6 +3992,9 @@ class PerArrhythmiaBenchmark(PerClassBenchmark):
 
         self.initialize()
 
+    def summary_classes(self, obj, record):
+        return self.arrhythmias[obj["record"]]['arrhythmias']
+
     def load_arrhythmia_csv(self, path):
         df = {"Major":[],"Minor":[],"Name":[], "Abreviation":[],"Synonyms":[]}
 
@@ -3810,11 +4108,11 @@ class PerArrhythmiaBenchmark(PerClassBenchmark):
         arrhythmias = self.arrhythmias[obj["record"]]['arrhythmias']
 
         for (st,en) in regions:
-            if not np.isnan(st) and st > trim and st < len(sig)-trim:
+            if not np.isnan(st) and st > self.trimleft and st < self.trimright:
                 all_pred_onsets.append(st)
-            if not np.isnan(en) and en > trim and en < len(sig)-trim:
+            if not np.isnan(en) and en > self.trimleft and en < self.trimright:
                 all_pred_offsets.append(en)
-            if not np.isnan(st) and not np.isnan(en) and st > trim and st < len(sig)-trim and en > trim and en < len(sig)-trim:
+            if not np.isnan(st) and not np.isnan(en) and st > self.trimleft and st < self.trimright and en > self.trimleft and en < self.trimright:
                 all_pred_centers.append((st+en)//2)
                 all_pred_widths.append(((st+en)//2,(en-st)/fs))
 
@@ -3835,13 +4133,13 @@ class PerArrhythmiaBenchmark(PerClassBenchmark):
                     off = all_true_offsets[i]
                     all_true_widths.append(((ons+off)/2, (off-ons)/fs))
 
-        all_true_onsets = [x for x in all_true_onsets if not np.isnan(x) and x > trim and x < len(sig)-trim]
-        all_true_centers = [x for x in all_true_centers if not np.isnan(x) and x > trim and x < len(sig)-trim]
-        all_true_offsets = [x for x in all_true_offsets if not np.isnan(x) and x > trim and x < len(sig)-trim]
+        all_true_onsets = [x for x in all_true_onsets if not np.isnan(x) and x > self.trimleft and x < self.trimright]
+        all_true_centers = [x for x in all_true_centers if not np.isnan(x) and x > self.trimleft and x < self.trimright]
+        all_true_offsets = [x for x in all_true_offsets if not np.isnan(x) and x > self.trimleft and x < self.trimright]
 
-        all_qrs_onsets = [x for x in obj["qrs"][0] if x > trim and x < len(sig)-trim]
-        all_qrs_centers = [x for x in obj["qrs"][1] if x > trim and x < len(sig)-trim]
-        all_qrs_offsets = [x for x in obj["qrs"][2] if x > trim and x < len(sig)-trim]
+        all_qrs_onsets = [x for x in obj["qrs"][0] if x > self.trimleft and x < self.trimright]
+        all_qrs_centers = [x for x in obj["qrs"][1] if x > self.trimleft and x < self.trimright]
+        all_qrs_offsets = [x for x in obj["qrs"][2] if x > self.trimleft and x < self.trimright]
 
         for arrhythmia in arrhythmias:
             tp, fp, fn, sds_onset = self.get_tp_fp_fn(all_pred_onsets, all_true_onsets, fs, isnan=False)

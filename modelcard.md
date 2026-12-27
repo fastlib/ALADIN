@@ -59,9 +59,12 @@ Held-out subsets (no overlap with the training set) from CPSC2018 (210 records),
 
 | Dataset | Records | Patients | Duration | Frequency | Leads | Type |
 |---|---|---|---|---|---|---|
-| RDB | 2,399 | 2,399 | 10 sec | 500 | 12 | Clinical |
+| RDB | 2,269 | 2,268 | 10 sec | 500 | 12 | Clinical |
+| LUDB | 200 | 200 | 10 sec | 500 | 12 | Clinical |
 
-Combined internal + external delineation validation total: **3,196 patients**.
+RDB is a subset of 2,399 Chapman recordings. 130 of them overlap with the 392 Chapman recordings in the ALADIN training data (matched by signal), so they are excluded from all RDB results; the list is in `benchmark/RDB_exclude_aladin_training.txt` (use `--no-exclude` to benchmark on all 2,399). Two of the remaining RDB records (SI0109 and SI0211) are the same Chapman recording. The RDB "VT" records are supraventricular tachycardias (Chapman SVT) and are reported as SVT.
+
+Combined internal + external delineation validation total: **3,266 records**.
 
 ### Internal diagnosis validation 
 Not applicable (no training was involved, all validation is external)
@@ -81,7 +84,7 @@ Diagnosis validation total: **13,780 patients**.
 Benchmark reproduction instructions and scripts are in [`benchmark.md`](benchmark.md) and `paper/`. Please request a Huggingface token from the authors to run the benchmark reproduction as the reproduction
 uses datasets that are not openly available anymore. Published comparisons include:
 
-- **Delineation performance** against Jimenez-Perez et al.'s `DelineatorSwitchAndCompose` model on the RDB and internal validation sets.
+- **Delineation performance** against Martinez et al.'s wavelet delineator, Jimenez-Perez et al.'s `DelineatorSwitchAndCompose` model, Park et al.'s SemiSegECG (ViT-Tiny, ST++, cross-domain checkpoint) and OpenECG (codec_v7, `openecg==0.14.0`) on the RDB, LUDB and internal validation sets, reported as fiducial SE/PPV/F1, mIoU, mBDSC and PR/QRS/QT interval MAE with patient-level bootstrap 95% CIs (`paper/bootstrap_ci.py`). All methods are evaluated on the same single lead (lead II for RDB and LUDB). SemiSegECG and OpenECG were trained on LUDB, so they are not compared on LUDB; Jimenez-Perez et al. is evaluated on LUDB out-of-fold (`--jimenez-out-of-fold`, record 130 excluded).
 - **Diagnosis performance** against ECGFounder, a ResNet baseline, and average cardiologist performance, on the Stanford (iRhythm) and CinC (AliveCor) diagnosis validation cohorts (see `paper/boxplot-stanford.py`, `paper/boxplot-cinc.py`).
 
 Note: the `data/STANFORD` and `data/CINC` folders present in this working copy (used by `benchmark_diagnosis_STANFORD.sh` / `benchmark_diagnosis_CINC.sh`) are evaluation/benchmark-reproduction data, not training data.

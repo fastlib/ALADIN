@@ -40,6 +40,14 @@ download_and_unzip "competitor_diagnostic_models.zip" "/data/benchmark"
 
 download_and_unzip "RDB.zip" "/data/RDB"
 
+# LUDB is openly available on PhysioNet (ODC-By 1.0)
+ludbzip="$(mktemp -t ludb.XXXXXX)"
+curl -fL -o "${ludbzip}" "https://physionet.org/static/published-projects/ludb/lobachevsky-university-electrocardiography-database-1.0.1.zip"
+unzip -o "${ludbzip}" -d /tmp/ludb
+rm -rf /data/LUDB
+mv /tmp/ludb/lobachevsky-university-electrocardiography-database-1.0.1 /data/LUDB
+rm -rf /tmp/ludb "${ludbzip}"
+
 ./data/CINC/download.sh
 
 #9. Make results folder
@@ -56,6 +64,7 @@ export HF_HOME=/models
 #12. Create latex table of delineation performance on validation set
 python paper/generate_results_tables.py --dataset VAL
 python paper/generate_results_tables.py --dataset RDB
+python paper/generate_results_tables.py --dataset LUDB
 
 #13. Run diagnostic benchmark on Stanford (~ 1.5 hour)
 ./benchmark_diagnosis_STANFORD.sh

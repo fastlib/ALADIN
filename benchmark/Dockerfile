@@ -51,6 +51,14 @@ RUN git clone https://github.com/guillermo-jimenez/DelineatorSwitchAndCompose.gi
     git clone https://github.com/guillermo-jimenez/sak.git DelineatorSwitchAndCompose/sak && \
     pip install ./DelineatorSwitchAndCompose/sak --no-deps
 
+#7. Clone SemiSegECG (Park et al., CIKM 2025), pinned; checkpoints are fetched by the wrapper in benchmark_delineation.py
+RUN git clone https://github.com/vuno/semi-seg-ecg.git && \
+    git -C semi-seg-ecg checkout cf22fb55b7e85f01c4450deb085f8ce5b0932dcb && \
+    pip install "gdown>=5,<6" "pyyaml>=6,<7"
+
+#8. OpenECG (VitalDB, 2026), pinned; the codec_v7 checkpoint ships inside the wheel
+RUN pip install "openecg==0.14.0"
+
 RUN chmod +x /app/benchmark/entrypoint.sh /app/benchmark_delineation.sh \
     /app/benchmark_diagnosis_STANFORD.sh /app/benchmark_diagnosis_CINC.sh
 

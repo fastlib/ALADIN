@@ -84,7 +84,7 @@ median_beat_delineations = record.median_beat.delineations.[p|qrs|t].[onset|offs
 
 ## Benchmark reproduction
 
-See [benchmark.md](benchmark.md) for details on reproducing the published delineation and diagnosis benchmarks on the Stanford, RDB, and CinC datasets.
+See [benchmark.md](benchmark.md) for details on reproducing the published delineation and diagnosis benchmarks on the Stanford, RDB, LUDB, and CinC datasets.
 
 ## Model card
 

@@ -274,15 +274,58 @@ def generate_latex_table(experiment, models, metrics, waves=["P", "QRS", "T"], u
 
 
 
+def generate_summary_latex_table(experiment, models, condition="ALL"):
+    """
+    Overall segmentation overlap (mIoU, mBDSC, in %) and interval errors
+    (PR, QRS, QT MAE, in ms) per algorithm, from the summary_<algorithm>_<experiment>.csv
+    files written by the delineation benchmarks.
+    """
+    basefolder = os.environ.get('benchmark_results')
+    overlap = ["mIoU", "mBDSC"]
+    intervals = ["PR", "QRS", "QT"]
+
+    rows = []
+    for model in models:
+        data = pd.read_csv(f'{basefolder}/delineation/summary_{model["algorithm"]}_{experiment}.csv')
+        rows.append(data[data["Condition"] == condition].iloc[0])
+
+    best = {}
+    for metric in overlap:
+        best[metric] = max(row[metric] for row in rows)
+    for interval in intervals:
+        best[interval] = min(row[f"{interval} MAE"] for row in rows)
+
+    latex = "\\begin{threeparttable} \n"
+    latex += "\\begin{tabular}{l|rr|rrr} \n"
+    latex += "\\toprule Method & mIoU (\\%) & mBDSC (\\%) & PR MAE (ms) & QRS MAE (ms) & QT MAE (ms) \\\\ \\midrule \n"
+    for model, row in zip(models, rows):
+        cells = [model["header"]]
+        for metric in overlap:
+            value = row[metric]
+            cell = f"{value:.1f}"
+            cells.append("\\textbf{" + cell + "}" if value == best[metric] else cell)
+        for interval in intervals:
+            mae, sd = row[f"{interval} MAE"], row[f"{interval} SD"]
+            cell = f"{mae:.1f}$\\pm${sd:.1f}"
+            cells.append("\\textbf{" + cell + "}" if mae == best[interval] else cell)
+        latex += " & ".join(cells) + " \\\\ \n"
+    latex += "\\bottomrule \n\\end{tabular} \n"
+    latex += "\\begin{tablenotes} \n\\item mIoU / mBDSC: intersection over union / boundary Dice averaged over P, QRS and T. "
+    latex += "MAE: mean absolute error $\\pm$ SD of the PR, QRS and QT intervals over matched beats. \n\\end{tablenotes} \n"
+    latex += "\\end{threeparttable}"
+
+    print(latex)
+
+
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Run benchmark')
-    parser.add_argument('--dataset', type=str, help='Dataset used to benchmark (VAL, RDB)', required=True)
+    parser.add_argument('--dataset', type=str, help='Dataset used to benchmark (VAL, RDB, LUDB)', required=True)
     args = parser.parse_args()
 
     experiment = args.dataset
-    if experiment not in ["VAL", "RDB"]:
-        print("No experiment selected, choose VAL or RDB")
+    if experiment not in ["VAL", "RDB", "LUDB"]:
+        print("No experiment selected, choose VAL, RDB or LUDB")
 
     algorithms = [
         {
@@ -294,6 +337,14 @@ if __name__ == '__main__':
             "header":"Jimenez 2024 \cite{jimenez2024delineation}"
         }, 
         {
+            "algorithm":"SemiSegECG_vit_tiny_stpp",
+            "header":"Park 2025 \\cite{park2025semisegecg}"
+        },
+        {
+            "algorithm":"OpenECG_codec_v7",
+            "header":"OpenECG 2026 \\cite{openecg2026}"
+        },
+        {
             "algorithm":"ALADIN",
             "header":"ALADIN"
         }]
@@ -303,6 +354,9 @@ if __name__ == '__main__':
     #metrics = ["Dice", "IoU"]
     metrics = ["BDice"]
     generate_latex_table(experiment, algorithms, metrics, use_abbr=True)
+
+    #Overall mIoU, mBDSC and PR/QRS/QT interval MAE
+    generate_summary_latex_table(experiment, algorithms)
 
     #Generate the macro tables
     #metrics = ["SE","PP","F1","Error"]

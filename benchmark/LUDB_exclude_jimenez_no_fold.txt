@@ -1,0 +1,2 @@
+# LUDB record 130 is in none of the DelineatorSwitchAndCompose (Jimenez 2024) validation folds, so it has no out-of-fold prediction.
+data/130
