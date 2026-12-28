@@ -14,10 +14,48 @@ from concurrent.futures import ProcessPoolExecutor
 from tqdm import tqdm
 import torch
 
+import bson
 from pymongo import MongoClient
 import psutil
 
 
+
+def load_al_records_from_dump(dump_folder, expname):
+    """
+    Read the labelled records selected by active learning run `expname` straight from a mongodump folder
+    (containing al.bson and data.bson), so no running MongoDB server is needed.
+    """
+    with open(os.path.join(dump_folder, "al.bson"), "rb") as f:
+        runs = [d for d in bson.decode_file_iter(f) if d.get("name") == expname]
+    if len(runs) != 1:
+        raise ValueError(f"Expected exactly one active learning run named {expname}, found {len(runs)}")
+    ids = {str(r) for it in runs[0]["iterations"] for r in it["recordings"]}
+
+    records = []
+    found = 0
+    with open(os.path.join(dump_folder, "data.bson"), "rb") as f:
+        while True:
+            head = f.read(4)
+            if len(head) == 0:
+                break
+            raw = head + f.read(int.from_bytes(head, "little") - 4)
+            # _id (a string) is always the first element: only fully decode the selected documents
+            if raw[4:9] != b"\x02_id\x00":
+                raise ValueError("Unexpected document layout in data.bson")
+            n = int.from_bytes(raw[9:13], "little")
+            if raw[13:13+n-1].decode() not in ids:
+                continue
+            found += 1
+            record = bson.decode(raw)
+            if record["status"] == "skipped" or record["database"] == "ICENTIA":
+                continue
+            if record["status"] != "labelled":
+                raise ValueError(f"Record not labelled: {record['recordname']}")
+            records.append(record)
+
+    if found != len(ids):
+        raise ValueError(f"Only {found} of the {len(ids)} selected records are present in the dump")
+    return records
 
 def monitor_memory():
     process = psutil.Process(os.getpid())
@@ -340,7 +378,7 @@ class GenericDatasetGenerator(Dataset):
         self.df = self.df.drop(idx)
 
 class MongoDBDatasetGenerator(GenericDatasetGenerator):
-    def __init__(self, detector="gt", cachenames=[""], split=True, type="train", expid=None, size=256, batch_size=16, augment=False, diagnoses=[], patientsplit=False, trainsplit=None, testsplit=None, valsplit=None, train_ratio=0.5, message="Preprocessing...", folder="./data/"):
+    def __init__(self, detector="gt", cachenames=[""], split=True, type="train", expid=None, size=256, batch_size=16, augment=False, diagnoses=[], patientsplit=False, trainsplit=None, testsplit=None, valsplit=None, train_ratio=0.5, message="Preprocessing...", folder="./data/", dump_folder=None, expname=None):
         
         self.detector = detector
         self.cachenames = cachenames
@@ -356,6 +394,8 @@ class MongoDBDatasetGenerator(GenericDatasetGenerator):
         self.type = type
         self.expid = expid
         self.diagnoses = diagnoses
+        self.dump_folder = dump_folder
+        self.expname = expname
 
         #check if file exists
         if(os.path.isfile(self.folder+self.cachename+"_processed.pkl")):
@@ -363,6 +403,30 @@ class MongoDBDatasetGenerator(GenericDatasetGenerator):
                 self.df = pickle.load(f)
         else:
             print("Create dataset")
+
+            records = self.fetch_records(expid, diagnoses)
+            self.process_records(records, split, train_ratio, message)
+
+        #tally the database distribution
+        dbs = self.df["dbs"].unique()
+        for db in dbs:
+            print(db, len(self.df[self.df["dbs"]==db]))
+
+        if split:
+            if(self.type=="train" or self.type=="pool" or self.type=="train_only_labels"):
+                self.df = self.df[self.df["istrain"]==1]
+                #self.shuffle(equal=True, interleave=True)
+            if(self.type=="test"):
+                self.df = self.df[self.df["istrain"]==0]
+            if(self.type=="val" or self.type=="val_only_labels"):
+                self.df = self.df[self.df["isval"]==1]
+
+        print(self.type+" set size: ", len(self.df))
+
+    def fetch_records(self, expid, diagnoses):
+            if self.type in ("al_train", "al_val"):
+                print("Retrieve records selected by active learning run", self.expname, "from dump")
+                return load_al_records_from_dump(self.dump_folder, self.expname)
 
             #connect to MongoDB
             client = MongoClient('mongodb://localhost:27017/', username='root', password='j230sdncjsdf234')
@@ -454,11 +518,12 @@ class MongoDBDatasetGenerator(GenericDatasetGenerator):
 
                 records = list(datadb.find({"diagnoses": {"$in": includediagnoses}, "database": {"$nin": ["ICENTIA"]}}))
 
-                    
+            return records
 
+    def process_records(self, records, split, train_ratio, message):
             print("Data retrieved", len(records))
 
-            cpus = 32
+            cpus = min(32, os.cpu_count())
             
             print("Using ", cpus, " cores")
             print(message)
@@ -503,22 +568,6 @@ class MongoDBDatasetGenerator(GenericDatasetGenerator):
 
                 with open((self.folder+self.cachename+"_processed.pkl"), "wb") as f:
                     pickle.dump(self.df, f, protocol=4)
-
-        #tally the database distribution
-        dbs = self.df["dbs"].unique()
-        for db in dbs:
-            print(db, len(self.df[self.df["dbs"]==db]))
-
-        if split:
-            if(self.type=="train" or self.type=="pool" or self.type=="train_only_labels"):
-                self.df = self.df[self.df["istrain"]==1]
-                #self.shuffle(equal=True, interleave=True)
-            if(self.type=="test"):
-                self.df = self.df[self.df["istrain"]==0]
-            if(self.type=="val" or self.type=="val_only_labels"):
-                self.df = self.df[self.df["isval"]==1]
-
-        print(self.type+" set size: ", len(self.df))
     
     def worker(self, data):
         fs = 204.8

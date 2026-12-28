@@ -18,9 +18,9 @@ from torch.utils.data import DataLoader
 
 from batchgenerators.utilities.file_and_folder_operations import join, load_json, isfile, save_json, maybe_mkdir_p
 
-from load import MongoDBChunkGenerator, MongoDataLoader, FromFolderGenerator
+from load import MongoDBChunkGenerator, MongoDataLoader, FromFolderGenerator, prepare_segments
 from train import Trainer, ECGFounderTrainer
-from model import HannunNet, ECGFounderNet
+from model import HannunNet, ECGFounderNet, logits_to_labels
 
 
 class Predictor(object):
@@ -37,7 +37,7 @@ class Predictor(object):
         # Load the model
 
         if isinstance(self.model_path, str):
-            checkpoint = torch.load(self.model_path, map_location=self.device)
+            checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
 
         new_state_dict = {}
         for k, value in checkpoint['network_weights'].items():
@@ -54,11 +54,9 @@ class Predictor(object):
         self.network.eval()
         with torch.no_grad():
             for i, rec in enumerate(data):
-                inp = torch.from_numpy(rec["xs"]).to(self.device)
-                inp = inp.unsqueeze(0)
-                output = self.network(inp)[0]
-                preds = torch.argmax(output, dim=1)
-                preds = preds.cpu().numpy()
+                inp = torch.from_numpy(prepare_segments(rec["xs"][0], 200)).to(self.device)
+                #[n_segments, n_classes], more than one class can be present per 10 s
+                preds = logits_to_labels(self.network(inp)).cpu().numpy()
                 all_predictions.append(preds)
 
         all_predictions = np.concatenate(all_predictions)
@@ -82,7 +80,7 @@ class ECGFounderPredictor(Predictor):
         # Load the model
 
         if isinstance(self.model_path, str):
-            checkpoint = torch.load(self.model_path, map_location=self.device)
+            checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
 
         new_state_dict = {}
         for k, value in checkpoint['network_weights'].items():

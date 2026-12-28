@@ -43,6 +43,15 @@ class TimeDistributed(nn.Module):
         x = x.reshape(batch_size, time_steps, output_features)
         return x
 
+def logits_to_labels(logits, threshold=0.5):
+    """
+    Multi-label decision: every class with a sigmoid probability above the threshold, or the most probable class if
+    there is none. logits: [n_segments, n_classes], returns a boolean tensor of the same shape.
+    """
+    labels = torch.sigmoid(logits) > threshold
+    best = F.one_hot(logits.argmax(1), logits.shape[1]).bool()
+    return torch.where(labels.any(1, keepdim=True), labels, best)
+
 class HannunNet(nn.Module):
     def __init__(self, n_classes: int, n_input_channel: int = 3, stochastic_depth_p=0.0, squeeze_excitation=False,
                  squeeze_excitation_rd_ratio=1./16):
@@ -93,19 +102,14 @@ class HannunNet(nn.Module):
                                        squeeze_excitation_reduction_ratio=squeeze_excitation_rd_ratio)
 
         self.gap = get_matching_pool_op(conv_op=self.ops['conv_op'], adaptive=True, pool_type='avg')(1)
-        self.classifier = TimeDistributed(nn.Linear(self.cfg['features_per_stage'][-1], n_classes, True))
+        self.classifier = nn.Linear(self.cfg['features_per_stage'][-1], n_classes, True)
 
     def forward(self, x):
-        x = self.encoder(x)
-        #x = self.gap(x)
-        #print(x.shape)
-        x = self.classifier(x)
-
-        return x
+        #one prediction per input segment (10 s): [batch_size, n_classes] logits, to be used with a sigmoid
+        return self.classifier(self.embed(x))
 
     def embed(self, x):
-        x = self.encoder(x)
-        return x
+        return self.gap(self.encoder(x)).flatten(1)
 
 class ECGFounderNet(nn.Module):
     def __init__(self, n_classes: int, n_input_channel: int = 3, features=False):

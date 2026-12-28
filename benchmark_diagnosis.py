@@ -34,6 +34,8 @@ import argparse
 import sys
 sys.path.append('./benchmark')
 from inference import Predictor, ECGFounderPredictor
+from load import prepare_segments
+from model import logits_to_labels
 
 def get_memory_usage_bytes() -> int:
     """Returns the RSS (resident set size) in bytes."""
@@ -334,12 +336,9 @@ class HannunModel(Predictor):
         with torch.no_grad():
             for i, rec in enumerate(data):
                 unique_gt_label = self.get_unique_diagnoses(os.path.join(folder, rec["id"]))
-                inp = torch.from_numpy(rec["xs"]).to(self.device)
-                inp = inp.unsqueeze(0)
-                output = self.network(inp)[0]
-                preds = torch.argmax(output, dim=1)
-                preds = preds.cpu().numpy()
-                unique_predictions = np.unique(preds)
+                inp = torch.from_numpy(prepare_segments(rec["xs"][0], 200)).to(self.device)
+                preds = logits_to_labels(self.network(inp)).cpu().numpy()
+                unique_predictions = np.where(preds.any(0))[0]
                 unique_predictions_label = [self.trainer.labels[up] for up in unique_predictions]
                 res["pred"].append(unique_predictions_label)
                 res["true"].append(unique_gt_label)
@@ -357,41 +356,29 @@ class HannunModel(Predictor):
         self.analyse_result_per_diagnosis(res, "WENCKEBACH")
         self.analyse_result_per_diagnosis(res, "NOISE")
 
-    def get_diagnoses_from_array(self, predictions):
+    def get_diagnoses_from_array(self, predictions, duration):
+        """predictions: boolean array [n_segments, n_classes]. Episodes of different rhythms can overlap."""
         diagnoses = []
-        cur_episode = -1
-        cur_episode_start = 0
-        #print("predictions: ", predictions)
-        for i in range(len(predictions)):
-            if predictions[i] != cur_episode:
-                if cur_episode != -1:
-                    diagnoses.append({"type":self.trainer.labels[cur_episode], "onset": (cur_episode_start*256)/200, "offset": (i*256)/200})
-                cur_episode = predictions[i]
-                cur_episode_start = i
+        for k, label in enumerate(self.trainer.labels):
+            start = None
+            for i in range(len(predictions) + 1):
+                present = i < len(predictions) and predictions[i, k]
+                if present and start is None:
+                    start = i
+                elif not present and start is not None:
+                    diagnoses.append({"type":label, "onset": start*10, "offset": min(i*10, duration)})
+                    start = None
 
-        diagnoses.append({"type":self.trainer.labels[cur_episode], "onset": (cur_episode_start*256)/200, "offset": (len(predictions)*256)/200})
-        return diagnoses
+        return sorted(diagnoses, key=lambda d: d["onset"])
 
     def predict_on_array(self, sig, fs):
-        
-        sig = resize_signal(sig, int(sig.shape[-1]*(200/fs)))
-        
-        sig = sig - np.mean(sig)
-        sig = (sig) / (np.std(sig))
 
-        size = 256
-        sig = sig[:int(len(sig)/size)*size]
-
-        diagnoses = []
         with torch.no_grad():
-            inp = torch.from_numpy(sig).float().to(self.device)
-            inp = inp[None,None,:]
-            output = self.network(inp)[0]
-            logits = output.cpu().numpy()
-            output = output.argmax(1)
-            output = output.cpu().numpy()
+            inp = torch.from_numpy(prepare_segments(sig, fs)).to(self.device)
+            output = self.network(inp)
+            predictions = logits_to_labels(output).cpu().numpy()
 
-            return self.get_diagnoses_from_array(output), logits
+            return self.get_diagnoses_from_array(predictions, len(sig)/fs), output.cpu().numpy()
 
 
 class ALADINModel(Model):

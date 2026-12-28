@@ -24,7 +24,7 @@ from batchgenerators.utilities.file_and_folder_operations import join, load_json
 
 from aladin import ALADIN
 from aladin.utils.helpers import Record
-from load import MongoDBChunkGenerator, FromFolderGenerator
+from load import MongoDBChunkGenerator, FromFolderGenerator, prepare_segments
 
 from inference import Predictor
 
@@ -35,7 +35,7 @@ class Embedder(Predictor):
     def embed_folder(self, datatype="train"):
 
         if isinstance(self.model_path, str):
-            checkpoint = torch.load(self.model_path, map_location=self.device)
+            checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
 
         new_state_dict = {}
         for k, value in checkpoint['network_weights'].items():
@@ -77,20 +77,14 @@ class Embedder(Predictor):
         self.network.eval()
         with torch.no_grad():
             for i in tqdm(range(len(df))):
-                xs = df.iloc[i]["xs"].astype(np.float32)[None,:]
-                labels = df.iloc[i]["label"] if "label" in df.columns else df.iloc[i]["label_256"]
-                print(labels)
-                dbs = df.iloc[i]["dbs"]
-                inp = torch.from_numpy(xs).to(self.device)
-                print(inp.shape)
-                output = self.network.embed(inp)[0]
-                print(output.shape)
-                output = output.permute(1,0)
-                output = output[4::7,:]
-                labels = labels[4::7]
-                #output = torch.mean(output, dim=1)
+                row = df.iloc[i]
+                dbs = row["dbs"]
+                inp = torch.from_numpy(prepare_segments(row["xs"][0], 200)).to(self.device)
+                output = self.network.embed(inp) #[n_segments, n_features], one embedding per 10 s
+                #most common label of every segment
+                labels = [np.bincount(row["label"]).argmax()] if "label" in df.columns else row["label_2000"]
                 embeddings.append(output.cpu().numpy())
-                meta.extend([{"db": dbs, "label": labels[i]} for i in range(output.shape[0])])
+                meta.extend([{"db": dbs, "label": labels[k]} for k in range(output.shape[0])])
 
         embeddings = np.concatenate(embeddings)
 

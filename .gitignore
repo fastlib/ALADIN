@@ -16,6 +16,8 @@
 !benchmark_delineation.sh
 !benchmark_diagnosis_CINC.sh
 !benchmark_diagnosis_STANFORD.sh
+!benchmark_diagnosis_ICENTIA.sh
+!benchmark.md
 
 # benchmark folder
 !benchmark/
@@ -86,8 +88,28 @@ aladin/build
 !.gitignore
 !.github/
 !.github/workflows/
-<<<<<<< HEAD
-!.github/ orkflows/**
-=======
 !.github/workflows/**
->>>>>>> dcb1b77f741757db6b6ce30d6a86dba8ca2e35b4
+
+# experiments: only the files that every environment needs, the rest is listed in benchmark/checkpoints.json
+!EXPERIMENTS.md
+!new_weights/
+new_weights/*
+!new_weights/stanford/
+new_weights/stanford/*
+!new_weights/stanford/split.json
+!new_weights/alivecor/
+new_weights/alivecor/*
+!new_weights/alivecor/sample.json
+
+# never commit weights, caches or patient data, wherever they are
+*.pkl
+*.pkl.gz
+*.pth
+*.pt
+*.npz
+*.ods
+*.bson
+__pycache__/
+.DS_Store
+label_review/
+data/ICENTIA/

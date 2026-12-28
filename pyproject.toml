@@ -83,6 +83,12 @@ benchmark = [
     "opencv-python==4.11.0.86",
     "defusedxml",
     "timm>=1.0.32,<2",
+]
+#see EXPERIMENTS.md
+experiments = [
+    "aladin-ecg[benchmark]",
+    "optuna>=5.1,<6",
+    "scikit-learn>=1.7,<2",
 ]          
 
 [build-system]

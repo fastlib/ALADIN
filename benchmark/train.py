@@ -1,3 +1,6 @@
+import os
+import sys
+import random
 import numpy as np
 import inspect
 from typing import Union, List
@@ -7,20 +10,27 @@ from time import time, sleep
 from tqdm import tqdm
 
 import argparse
+import matplotlib.pyplot as plt
+import seaborn as sns
 import torch
 from torch import nn
 from torch._dynamo import OptimizedModule
 from torch.cuda.amp import GradScaler
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import _LRScheduler, ReduceLROnPlateau
-from sklearn.metrics import precision_recall_curve
 
 from batchgenerators.utilities.file_and_folder_operations import join, load_json, isfile, save_json, maybe_mkdir_p
 
-from load import MongoDBChunkGenerator, MongoDataLoader
-from model import HannunNet, ECGFounderNet
+from load import MongoDBChunkGenerator, MongoDataLoader, SegmentGenerator
+from model import HannunNet, ECGFounderNet, logits_to_labels
 
 
+
+
+def f1_per_class(tp, fp, fn):
+    """F1 per class. A class that is present but never predicted scores 0; NaN only if a class does not occur at all."""
+    denominator = 2*tp + fp + fn
+    return np.divide(2*tp, denominator, out=np.full(len(tp), np.nan), where=denominator > 0)
 
 
 def empty_cache(device: torch.device):
@@ -150,7 +160,7 @@ class Logger(object):
                  linewidth=4)
         ax.set_xlabel("epoch")
         ax.set_ylabel("loss")
-        ax2.set_ylabel("pseudo dice")
+        ax2.set_ylabel("F1")
         ax.legend(loc=(0, 1))
         ax2.legend(loc=(0.2, 1))
 
@@ -185,11 +195,11 @@ class Logger(object):
         self.my_fantastic_logging = checkpoint
 
 class Trainer(object):
-    def __init__(self, device: torch.device = None):
+    def __init__(self, device: torch.device = None, dump_folder: str = None, expname: str = "ALADIN", seed: int = 0, corrections: str = None):
 
         self.local_rank = 0
         if device is None:
-            self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+            self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
         else:
             self.device = device
 
@@ -199,16 +209,25 @@ class Trainer(object):
         print(f"Using device: {self.device}")
 
         self.my_init_kwargs = {}
-        for k in inspect.signature(self.__init__).parameters.keys():
-            self.my_init_kwargs[k] = locals()[k]
+        for k in inspect.signature(Trainer.__init__).parameters.keys():
+            if k not in ("self", "dump_folder", "corrections"): #local paths, do not belong in a checkpoint that may be shared
+                self.my_init_kwargs[k] = locals()[k]
 
         self.output_folder = "./new_weights"
+
+        #active learning run (and the mongodump folder that contains it) that is used for training
+        self.dump_folder = dump_folder
+        self.expname = expname
+        self.corrections = corrections #reviewed labels, see review_labels.py
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
 
         ### Some hyperparameters for you to fiddle with
         self.initial_lr = 1e-3
         self.weight_decay = 1e-5
         self.num_iterations_per_epoch = 250
-        self.num_val_iterations_per_epoch = 50
         self.num_epochs = 100
         self.current_epoch = 0
         self.batch_size = 128
@@ -238,7 +257,7 @@ class Trainer(object):
         self._best_ema = None
 
         ### checkpoint saving stuff
-        self.save_every = 50
+        self.save_every = 1
         self.disable_checkpointing = False
 
         self.was_initialized = False
@@ -270,43 +289,27 @@ class Trainer(object):
 
     def get_dataloaders(self):
 
-        diagnoses = [
-            "SR","SB","ST","SA",
-            "AFIB","AFL","AFIB/AFL",
-            "HAY","AVB II",
-            "CHB",
-            "BIG",
-            "TRI",
-            "AT","AR","AER",
-            "IVR","AIVR",
-            "JR","AJR","AVJR",
-            "SVT","SVA","AVRT","AVNRT",
-            "VT",
-            "WENCK",
-            "NOISE"
-        ]
-
-        train = MongoDBChunkGenerator(cachenames=[self.network.name], folder="", diagnoses=diagnoses, split=True, train_ratio=0.8, type="train_only_labels", batch_size=self.batch_size)
-        val = MongoDBChunkGenerator(cachenames=[self.network.name], folder="", diagnoses=diagnoses, split=True, train_ratio=0.8, type="val_only_labels", batch_size=self.batch_size)
+        train = SegmentGenerator(cachenames=[self.network.name+"_AL"], folder="", split=True, train_ratio=0.8, type="al_train", batch_size=self.batch_size, dump_folder=self.dump_folder, expname=self.expname, corrections=self.corrections)
+        val = SegmentGenerator(cachenames=[self.network.name+"_AL"], folder="", split=True, train_ratio=0.8, type="al_val", batch_size=self.batch_size, dump_folder=self.dump_folder, expname=self.expname, corrections=self.corrections)
 
         train_loader = MongoDataLoader(train, self.batch_size,
                                         do_sampling=True,
                                         do_balanced=False,
-                                        multiple_labels=False,
-                                       transforms=None)
+                                        multiple_labels=True,
+                                       transforms=None, augment=True)
         val_loader = MongoDataLoader(val, self.batch_size,
                                         do_sampling=False,
                                         do_balanced=False,
-                                        multiple_labels=False,
-                                       transforms=None)
+                                        multiple_labels=True,
+                                       transforms=None, infinite=False)
 
         _ = next(train_loader)
-        _ = next(val_loader)
 
         return train_loader, val_loader
 
     def _build_loss(self):
-        loss = nn.CrossEntropyLoss()
+        #more than one rhythm can be present: independent sigmoid per class
+        loss = nn.BCEWithLogitsLoss()
         loss = loss.to(self.device)
 
         return loss
@@ -319,7 +322,7 @@ class Trainer(object):
         # optimizer = torch.optim.SGD(self.network.parameters(), self.initial_lr, weight_decay=self.weight_decay,
         #                             momentum=0.99, nesterov=True)
         #lr_scheduler = PolyLRScheduler(optimizer, self.initial_lr, self.num_epochs)
-        lr_scheduler = ReduceLROnPlateau(optimizer, patience=100, factor=0.1)
+        lr_scheduler = ReduceLROnPlateau(optimizer, patience=10, factor=0.1)
         return optimizer, lr_scheduler
 
 
@@ -368,7 +371,7 @@ class Trainer(object):
         # dirty hack because on_epoch_end increments the epoch counter and this is executed afterwards.
         # This will lead to the wrong current epoch to be stored
         self.current_epoch -= 1
-        self.save_checkpoint(join(self.output_folder, "checkpoint_final.pth"))
+        self.save_checkpoint(join(self.output_folder, self.network.name+"_checkpoint_final.pth"))
         self.current_epoch += 1
 
         # now we can delete latest
@@ -380,7 +383,6 @@ class Trainer(object):
 
     def on_train_epoch_start(self):
         self.network.train()
-        self.lr_scheduler.step(self.current_epoch)
         self.print_to_log_file('')
         self.print_to_log_file(f'Epoch {self.current_epoch}')
         self.print_to_log_file(
@@ -402,9 +404,6 @@ class Trainer(object):
         output = self.network(data)
         del data
         
-        output = output.view(-1, output.size(-1))  # Shape: [batch_size * num_predictions, num_classes]
-        target = target.view(-1)  # Shape: [batch_size * num_predictions]
-
         l = self.loss(output, target)
 
         if self.grad_scaler is not None:
@@ -432,21 +431,6 @@ class Trainer(object):
     def on_validation_epoch_start(self):
         self.network.eval()
 
-    def find_optimal_thresholds(self, gt, pred):
-        optimal_thresholds = []
-        for i in range(gt.shape[1]):
-            #fpr, tpr, thresholds = roc_curve(gt[:, i], pred[:, i])
-            #optimal_idx = np.argmax(tpr - fpr)  
-            #optimal_thresholds.append(thresholds[optimal_idx])
-            #get f1 score
-            precision, recall, thresholds = precision_recall_curve(gt[:, i], pred[:, i])
-            f1 = 2 * (precision * recall) / (precision + recall)
-            optimal_idx = np.argmax(f1)
-            print(f"Optimal threshold for {self.labels[i]}: {thresholds[optimal_idx]}, F1: {f1[optimal_idx]}")
-            optimal_thresholds.append(thresholds[optimal_idx])
-        
-        return np.array(optimal_thresholds)
-
     def validation_step(self, batch: dict) -> dict:
         data = batch['xs']
         target = batch['ys']
@@ -465,30 +449,17 @@ class Trainer(object):
         output = self.network(data)
         del data
 
-        output = output.view(-1, output.size(-1))  # Shape: [batch_size * num_predictions, num_classes]
-        target = target.view(-1)  # Shape: [batch_size * num_predictions]
-        output_res = output.argmax(1)
-        #print(output.shape, target.shape)
         l = self.loss(output, target)
 
-        #print(output.shape)
+        y_pred = logits_to_labels(output).cpu().numpy()
+        y_true = target.cpu().numpy() > 0.5
 
-        # no need for softmax
-        output_res = output_res.to('cpu').numpy()
-        target = target.to('cpu').numpy()
+        tp = np.sum(y_pred & y_true, 0)
+        fp = np.sum(y_pred & ~y_true, 0)
+        fn = np.sum(~y_pred & y_true, 0)
+        tn = np.sum(~y_pred & ~y_true, 0)
 
-        tp = np.zeros(self.num_segmentation_heads)
-        fp = np.zeros(self.num_segmentation_heads)
-        fn = np.zeros(self.num_segmentation_heads)
-        tn = np.zeros(self.num_segmentation_heads)
-
-        for i in range(self.num_segmentation_heads):
-            tp[i] = np.sum((output_res == i) & (target == i))
-            fp[i] = np.sum((output_res == i) & (target != i))
-            fn[i] = np.sum((output_res != i) & (target == i))
-            tn[i] = np.sum((output_res != i) & (target != i))
-
-        return {'loss': l.detach().cpu().numpy(), 'tp': tp, 'fp': fp, 'fn': fn, 'tn': tn}
+        return {'loss': l.detach().cpu().numpy(), 'tp': tp, 'fp': fp, 'fn': fn, 'tn': tn, 'n': batch['xs'].shape[0]}
 
     def on_validation_epoch_end(self, val_outputs: List[dict]):
         outputs_collated = collate_outputs(val_outputs)
@@ -497,13 +468,15 @@ class Trainer(object):
         fn = np.sum(outputs_collated['fn'], 0)
         tn = np.sum(outputs_collated['tn'], 0)
 
-        sensitivity = tp / (tp + fn)
-        specificity = tn / (tn + fp)
-        precision = tp / (tp + fp)
-        f1 = 2 * (precision * sensitivity) / (precision + sensitivity)
-        print(f1)
-        
-        loss = np.nanmean(outputs_collated['loss'])
+        f1 = f1_per_class(tp, fp, fn)
+        self.print_to_log_file('F1', {l: round(float(v), 3) for l, v in zip(self.labels, f1)})
+
+        #weigh by batch size, the last batch is smaller
+        loss = np.average(np.ravel(outputs_collated['loss']), weights=outputs_collated['n'])
+        if isinstance(self.lr_scheduler, ReduceLROnPlateau):
+            self.lr_scheduler.step(loss)
+        else:
+            self.lr_scheduler.step()
 
         self.logger.log('val_losses', loss, self.current_epoch)
         self.logger.log('mean_f1', np.nanmean(f1), self.current_epoch)
@@ -512,61 +485,24 @@ class Trainer(object):
         if not self.was_initialized:
             self.initialize()
 
+        _, self.dataloader_val = self.get_dataloaders()
         self.load_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_best.pth'))
 
-        self.perform_actual_validation()
+        with torch.no_grad():
+            self.perform_actual_validation()
 
     def perform_actual_validation(self, save_probabilities: bool = False):
         self.network.eval()
 
-        val = MongoDBChunkGenerator(cachenames=[self.network.name], folder="", split=True, train_ratio=0.8, type="val_only_labels", batch_size=self.batch_size)
-        keys = val.get_ids()
+        outputs = collate_outputs([self.validation_step(batch) for batch in self.dataloader_val])
+        tp, fp, fn = (np.sum(outputs[k], 0) for k in ('tp', 'fp', 'fn'))
 
-        tp = np.zeros(self.num_segmentation_heads)
-        fp = np.zeros(self.num_segmentation_heads)
-        fn = np.zeros(self.num_segmentation_heads)
-        tn = np.zeros(self.num_segmentation_heads)
-
-        gt = np.zeros((len(keys), self.num_segmentation_heads))
-        pred = np.zeros((len(keys), self.num_segmentation_heads))
-
-        for k in tqdm(keys):
-            data, target, properties = val.load_case(k)
-            data = torch.from_numpy(data).float()
-            target = torch.from_numpy(target)
-
-
-            data = data.to(self.device, non_blocking=True)
-            if isinstance(target, list):
-                target = [i.to(self.device, non_blocking=True) for i in target]
-            else:
-                target = target.to(self.device, non_blocking=True)
-            
-            data = data[None, :]
-
-            output = self.network(data)[0]
-            output = output.argmax(1)
-            del data
-
-            #detach and move to cpu
-            output_res = output.detach().cpu().numpy()
-            target = target.detach().cpu().numpy()
-
-            for i in range(self.num_segmentation_heads):
-                tp[i] += np.sum((output_res == i) & (target == i))
-                fp[i] += np.sum((output_res == i) & (target != i))
-                fn[i] += np.sum((output_res != i) & (target == i))
-                tn[i] += np.sum((output_res != i) & (target != i))
-
-        sensitivity = tp / (tp + fn)
-        specificity = tn / (tn + fp)
-        precision = tp / (tp + fp)
-        f1 = 2 * (precision * sensitivity) / (precision + sensitivity)
+        f1 = f1_per_class(tp, fp, fn)
         
         for i in range(self.num_segmentation_heads):
-            print(f"{self.labels[i]}: {f1[i]*100}%")
+            self.print_to_log_file(f"{self.labels[i]}: {f1[i]*100:.1f}% (tp {tp[i]:.0f}, fp {fp[i]:.0f}, fn {fn[i]:.0f})")
 
-        print(f"Mean F1: {np.mean(f1)*100}%")
+        self.print_to_log_file(f"Mean F1: {np.nanmean(f1)*100:.1f}%")
 
     def on_epoch_start(self):
         self.logger.log('epoch_start_timestamps', time(), self.current_epoch)
@@ -579,24 +515,21 @@ class Trainer(object):
         self.print_to_log_file(
             f"Epoch time: {np.round(self.logger.my_fantastic_logging['epoch_end_timestamps'][-1] - self.logger.my_fantastic_logging['epoch_start_timestamps'][-1], decimals=2)} s")
 
-        # handling periodic checkpointing
-        current_epoch = self.current_epoch
-        if (current_epoch + 1) % self.save_every == 0 and current_epoch != (self.num_epochs - 1):
-            self.save_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_latest.pth'))
-
         #handle 'best' checkpointing. ema_fg_dice is computed by the logger and can be accessed like this
         if self._best_ema is None or self.logger.my_fantastic_logging['ema_f1'][-1] > self._best_ema:
             self._best_ema = self.logger.my_fantastic_logging['ema_f1'][-1]
             self.print_to_log_file(f"Yayy! New best EMA F1: {np.round(self._best_ema, decimals=4)}")
             self.save_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_best.pth'))
 
-        # if self.local_rank == 0:
-        #     self.logger.plot_progress_png(self.output_folder)
+        # handling periodic checkpointing (after 'best', so that a resumed training knows the best score)
+        current_epoch = self.current_epoch
+        if (current_epoch + 1) % self.save_every == 0 and current_epoch != (self.num_epochs - 1):
+            self.save_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_latest.pth'))
+
+        if self.local_rank == 0:
+            self.logger.plot_progress_png(self.output_folder)
 
         self.current_epoch += 1
-
-    def on_train_end(self):
-        pass
 
     def save_checkpoint(self, filename: str) -> None:
         if self.local_rank == 0:
@@ -608,6 +541,7 @@ class Trainer(object):
                 checkpoint = {
                     'network_weights': mod.state_dict(),
                     'optimizer_state': self.optimizer.state_dict(),
+                    'lr_scheduler_state': self.lr_scheduler.state_dict(),
                     'grad_scaler_state': self.grad_scaler.state_dict() if self.grad_scaler is not None else None,
                     'logging': self.logger.get_checkpoint(),
                     '_best_ema': self._best_ema,
@@ -623,7 +557,7 @@ class Trainer(object):
             self.initialize()
 
         if isinstance(filename_or_checkpoint, str):
-            checkpoint = torch.load(filename_or_checkpoint, map_location=self.device)
+            checkpoint = torch.load(filename_or_checkpoint, map_location=self.device, weights_only=False)
         # if state dict comes from nn.DataParallel but we use non-parallel model here then the state dict keys do not
         # match. Use heuristic to make it match
         new_state_dict = {}
@@ -642,12 +576,18 @@ class Trainer(object):
             self.network.load_state_dict(new_state_dict)
 
         self.optimizer.load_state_dict(checkpoint['optimizer_state'])
+        if 'lr_scheduler_state' in checkpoint:
+            self.lr_scheduler.load_state_dict(checkpoint['lr_scheduler_state'])
         if self.grad_scaler is not None:
             if checkpoint['grad_scaler_state'] is not None:
                 self.grad_scaler.load_state_dict(checkpoint['grad_scaler_state'])
 
-    def run_training(self):
+    def run_training(self, resume=False):
         self.on_train_start()
+
+        if resume:
+            self.load_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_latest.pth'))
+            self.print_to_log_file(f'Resuming at epoch {self.current_epoch}')
 
         for epoch in range(self.current_epoch, self.num_epochs):
             self.on_epoch_start()
@@ -661,15 +601,18 @@ class Trainer(object):
             with torch.no_grad():
                 self.on_validation_epoch_start()
                 val_outputs = []
-                for batch_id in range(self.num_val_iterations_per_epoch):
-                    val_outputs.append(self.validation_step(next(self.dataloader_val)))
+                for batch in self.dataloader_val: #full validation set
+                    val_outputs.append(self.validation_step(batch))
                 self.on_validation_epoch_end(val_outputs)
 
             self.on_epoch_end()
 
         self.on_train_end()
 
-        self.perform_actual_validation()
+        #report the performance of the checkpoint that is used by the benchmark
+        self.load_checkpoint(join(self.output_folder, self.network.name+'_checkpoint_best.pth'))
+        with torch.no_grad():
+            self.perform_actual_validation()
 
 
 class ECGFounderTrainer(Trainer):
@@ -680,7 +623,6 @@ class ECGFounderTrainer(Trainer):
         self.initial_lr = 1e-4
         self.weight_decay = 1e-5
         self.num_iterations_per_epoch = 250
-        self.num_val_iterations_per_epoch = 50
         self.num_epochs = 30
         self.current_epoch = 0
         self.batch_size = 128
@@ -730,171 +672,34 @@ class ECGFounderTrainer(Trainer):
                                         do_sampling=False,
                                         do_balanced=False,
                                         multiple_labels=True,
-                                       transforms=None)
+                                       transforms=None, infinite=False)
 
         _ = next(train_loader)
-        _ = next(val_loader)
 
         return train_loader, val_loader
-
-    def train_step(self, batch: dict) -> dict:
-        data = batch['xs']
-        target = batch['ys']
-
-        data = data.to(self.device, non_blocking=True)
-        if isinstance(target, list):
-            target = [i.to(self.device, non_blocking=True) for i in target]
-        else:
-            target = target.to(self.device, non_blocking=True)
-
-        self.optimizer.zero_grad(set_to_none=True)
-        output = self.network(data)
-        del data
-
-        l = self.loss(output, target)
-
-        if self.grad_scaler is not None:
-            self.grad_scaler.scale(l).backward()
-            self.grad_scaler.unscale_(self.optimizer)
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 13)
-            self.grad_scaler.step(self.optimizer)
-            self.grad_scaler.update()
-        else:
-            l.backward()
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 13)
-            self.optimizer.step()
-        
-        return {'loss': l.detach().cpu().numpy()}
-
-    def validation_step(self, batch: dict) -> dict:
-        data = batch['xs']
-        target = batch['ys']
-
-        data = data.to(self.device, non_blocking=True)
-        if isinstance(target, list):
-            target = [i.to(self.device, non_blocking=True) for i in target]
-        else:
-            target = target.to(self.device, non_blocking=True)
-
-        # Autocast can be annoying
-        # If the device_type is 'cpu' then it's slow as heck and needs to be disabled.
-        # If the device_type is 'mps' then it will complain that mps is not implemented, even if enabled=False is set. Whyyyyyyy. (this is why we don't make use of enabled=False)
-        # So autocast will only be active if we have a cuda device.
-
-        output = self.network(data)
-        del data
-
-        l = self.loss(output, target)
-        output = torch.sigmoid(output)
-        output_res = torch.round(output)
-
-        #print(output.shape)
-
-        # no need for softmax
-        output_res = output_res.to('cpu').numpy()
-        target = target.to('cpu').numpy()
-
-        tp = np.zeros(self.num_segmentation_heads)
-        fp = np.zeros(self.num_segmentation_heads)
-        fn = np.zeros(self.num_segmentation_heads)
-        tn = np.zeros(self.num_segmentation_heads)
-
-        # Convert to boolean arrays
-        y_true = target.astype(bool)
-        y_pred = output_res.astype(bool)
-
-        # Calculate true positives, false positives, false negatives, and true negatives
-        for i in range(self.num_segmentation_heads):
-            tp[i] = np.sum((y_pred[:, i] == 1) & (y_true[:, i] == 1))
-            fp[i] = np.sum((y_pred[:, i] == 1) & (y_true[:, i] == 0))
-            fn[i] = np.sum((y_pred[:, i] == 0) & (y_true[:, i] == 1))
-            tn[i] = np.sum((y_pred[:, i] == 0) & (y_true[:, i] == 0))
-
-        return {'loss': l.detach().cpu().numpy(), 'tp': tp, 'fp': fp, 'fn': fn, 'tn': tn}
-
-    def perform_actual_validation(self, save_probabilities: bool = False):
-        self.network.eval()
-
-        val = MongoDBChunkGenerator(cachenames=[self.network.name], folder="", split=True, train_ratio=0.8, type="val_only_labels", batch_size=self.batch_size, multiple_labels=True, size=1000)
-        keys = val.get_ids()
-
-        tp = np.zeros(self.num_segmentation_heads)
-        fp = np.zeros(self.num_segmentation_heads)
-        fn = np.zeros(self.num_segmentation_heads)
-        tn = np.zeros(self.num_segmentation_heads)
-
-        gt = np.zeros((len(keys), self.num_segmentation_heads))
-        pred = np.zeros((len(keys), self.num_segmentation_heads))
-
-        for k in tqdm(keys):
-            data, target, properties = val.load_case(k)
-            data = torch.from_numpy(data).float()
-            target = torch.from_numpy(target)
-
-
-            data = data.to(self.device, non_blocking=True)
-            if isinstance(target, list):
-                target = [i.to(self.device, non_blocking=True) for i in target]
-            else:
-                target = target.to(self.device, non_blocking=True)
-            
-            data = data[None, :]
-
-            output = self.network(data)[0]
-            output = torch.sigmoid(output)
-            output = torch.round(output)
-
-            #print(output.shape, target.shape)
-
-            pred[k, :] = output.detach().cpu().numpy()
-            gt[k, :] = target.detach().cpu().numpy()
-
-            del data
-
-            #detach and move to cpu
-            output_res = output.detach().cpu().numpy()
-            target = target.detach().cpu().numpy()
-
-            y_pred = output_res.astype(bool)
-            y_true = target.astype(bool)
-
-            for i in range(self.num_segmentation_heads):
-                tp[i] += np.sum((y_pred[i] == 1) & (y_true[i] == 1))
-                fp[i] += np.sum((y_pred[i] == 1) & (y_true[i] == 0))
-                fn[i] += np.sum((y_pred[i] == 0) & (y_true[i] == 1))
-                tn[i] += np.sum((y_pred[i] == 0) & (y_true[i] == 0))
-
-        print(self.find_optimal_thresholds(gt, pred))
-
-        sensitivity = tp / (tp + fn)
-        specificity = tn / (tn + fp)
-        precision = tp / (tp + fp)
-        f1 = 2 * (precision * sensitivity) / (precision + sensitivity)
-        
-        for i in range(self.num_segmentation_heads):
-            print(f"{self.labels[i]}: {f1[i]*100}%")
-
-        print(f"Mean F1: {np.mean(f1)*100}%")
-
-    def _build_loss(self):
-        loss = nn.BCEWithLogitsLoss()
-        loss = loss.to(self.device)
-
-        return loss
 
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Run benchmark')
     parser.add_argument('--method', type=str, help='RESNET or ECGFOUNDER', required=True)
+    parser.add_argument('--dump-folder', type=str, help='mongodump folder of the orion database (RESNET)')
+    parser.add_argument('--expname', type=str, default='ALADIN', help='name of the active learning run (RESNET)')
+    parser.add_argument('--corrections', type=str, help='json file with reviewed labels, written by review_labels.py (RESNET)')
+    parser.add_argument('--epochs', type=int, help='overrides the default number of epochs')
+    parser.add_argument('--resume', action='store_true', help='continue an interrupted training from the latest checkpoint')
     args = parser.parse_args()
 
     if args.method == "RESNET":
         print("Using RESNET")
-        trainer = Trainer()
-        trainer.run_training()
+        if args.dump_folder is None:
+            parser.error("--dump-folder is required for RESNET")
+        trainer = Trainer(dump_folder=args.dump_folder, expname=args.expname, corrections=args.corrections)
+        if args.epochs is not None:
+            trainer.num_epochs = args.epochs
+        trainer.run_training(resume=args.resume)
     elif args.method == "ECGFOUNDER":
         print("Using ECGFOUNDER")
         trainer = ECGFounderTrainer()
-        trainer.run_training()
+        trainer.run_training(resume=args.resume)
     else:
         raise ValueError("Method not recognized")

@@ -4,6 +4,7 @@ import pickle
 import torch
 from typing import Tuple, Union, List
 import glob
+import hashlib
 import os
 import wfdb
 import json
@@ -18,25 +19,73 @@ from dataloader import MongoDBDatasetGenerator
 from batchgenerators.dataloading.data_loader import DataLoader
 
 
+#input of the ResNet: 10 s at the sampling frequency of the database
+SEGMENT_FS = 204.8
+SEGMENT_LENGTH = 2048
+
+
+def augment_ecg(ecg, fs, max_shift=1.0):
+    """
+    Random augmentation of a normalised single-lead ECG. The heart rate, polarity and wave order are left intact, as
+    these determine the rhythm label. The added noise is mild, so that it does not turn a window into class NOISE.
+    """
+    t = np.arange(len(ecg))/fs
+    ecg = ecg.copy()
+
+    #slow amplitude modulation (e.g. breathing)
+    if np.random.random() < 0.5:
+        ecg *= 1 + np.random.uniform(0, 0.2)*np.sin(2*np.pi*(np.random.uniform(0.1, 0.5)*t + np.random.random()))
+    #baseline wander
+    if np.random.random() < 0.5:
+        ecg += np.random.uniform(0, 0.3)*np.sin(2*np.pi*(np.random.uniform(0.05, 0.5)*t + np.random.random()))
+    #white (muscle/sensor) noise
+    if np.random.random() < 0.5:
+        ecg += np.random.uniform(0, 0.15)*np.random.standard_normal(len(ecg))
+    #powerline interference
+    if np.random.random() < 0.2:
+        ecg += np.random.uniform(0, 0.1)*np.sin(2*np.pi*(np.random.choice([50, 60])*t + np.random.random()))
+
+    #normalise as is done during inference, followed by amplitude scaling
+    ecg = normalise(ecg)*np.random.uniform(0.8, 1.25)
+
+    #time shift of at most max_shift s, padded with zeros (like short recordings during inference)
+    shift = np.random.randint(-int(max_shift*fs), int(max_shift*fs) + 1)
+    shifted = np.zeros_like(ecg)
+    shifted[max(0, shift):len(ecg)+min(0, shift)] = ecg[max(0, -shift):len(ecg)-max(0, shift)]
+    return shifted
+
+
+def prepare_segments(ecg, fs):
+    """
+    Split a single-lead ECG in 10 s segments and preprocess them exactly like the training data. A last segment that is
+    shorter than 10 s is padded with zeros, or dropped if it is shorter than 2.5 s. Returns [n_segments, 1, 2048].
+    """
+    ecg = np.asarray(ecg, dtype=float)
+    length = int(round(len(ecg)*SEGMENT_FS/fs))
+    if length != len(ecg):
+        ecg = np.interp(np.linspace(0, len(ecg) - 1, length), np.arange(len(ecg)), ecg)
+
+    segments = []
+    for start in range(0, len(ecg), SEGMENT_LENGTH):
+        segment = ecg[start:start+SEGMENT_LENGTH]
+        if start > 0 and len(segment) < SEGMENT_LENGTH/4:
+            break
+        segments.append(np.pad(normalise(segment), (0, SEGMENT_LENGTH - len(segment))))
+    return np.array(segments, dtype=np.float32)[:, None]
+
+
+def normalise(ecg):
+    std = np.std(ecg)
+    return (ecg - np.mean(ecg))/std if std > 0 else ecg - np.mean(ecg)
+
+
 class MongoDBChunkGenerator(MongoDBDatasetGenerator):
-    def __init__(self, detector="gt", cachenames=[""], split=True, type="train", expid=None, size=256, batch_size=16, augment=False, multiple_labels=False, diagnoses=[], patientsplit=False, trainsplit=None, testsplit=None, valsplit=None, train_ratio=0.5, message="Preprocessing...", folder="./data/"):
+    extra_config = {}
+
+    def __init__(self, detector="gt", cachenames=[""], split=True, type="train", expid=None, size=256, batch_size=16, augment=False, multiple_labels=False, diagnoses=[], patientsplit=False, trainsplit=None, testsplit=None, valsplit=None, train_ratio=0.5, message="Preprocessing...", folder="./data/", dump_folder=None, expname=None, split_seed=0):
         
-        self.label_mapper = [
-            ["SR","SB","ST","SA"], #NSR
-            ["AFIB","AFL","AFIB/AFL"], #AFIB/AFL
-            ["HAY","AVB II"], #AVB2/CHB
-            ["CHB"],
-            ["BIG"], #BIGEMINY
-            ["TRI"], #TRIGEMINY
-            ["AT","AR","AER"], #EAR
-            ["IVR","AIVR"], #IVR
-            ["JR","AJR","AVJR"], #JR
-            ["SVT","SVA","AVRT","AVNRT"], #SVT
-            ["VT"], #VT
-            ["WENCK"], #Wenckebach
-            ["NOISE"] #Noise
-        ]
-        #NSR,AFIB,CHB,BIG,TRI,EAR,IVR,JR,SVT,VT,WENCK,NOISE
+        self.split_seed = split_seed
+        self.define_labels()
         self.multiple_labels = multiple_labels
         self.sampling_probablities = [
             1,
@@ -68,7 +117,18 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         #     1
         # ]
         
-        super().__init__(detector=detector, cachenames=cachenames, split=False, type=type, expid=expid, size=size, batch_size=batch_size, augment=augment, diagnoses=diagnoses, patientsplit=patientsplit, trainsplit=trainsplit, testsplit=testsplit, valsplit=valsplit, train_ratio=train_ratio, message=message, folder=folder)
+        #the cache name contains a hash of everything that determines its content, so that a cache made with another
+        #record selection, label definition or split is never reused silently
+        config = {
+            "version": 5,
+            "selection": [expname, os.path.abspath(dump_folder)] if type in ("al_train", "al_val") else [type.split("_", 1)[-1], str(expid), sorted(diagnoses)],
+            "label_mapper": self.label_mapper, "excluded": self.excluded_rhythms,
+            "sampling": self.sampling_probablities, "multiple_labels": multiple_labels, "size": size,
+            "split": split, "train_ratio": train_ratio, "split_seed": split_seed, **self.extra_config,
+        }
+        cachenames = [*cachenames, hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]]
+
+        super().__init__(detector=detector, cachenames=cachenames, split=False, type=type, expid=expid, size=size, batch_size=batch_size, augment=augment, diagnoses=diagnoses, patientsplit=patientsplit, trainsplit=trainsplit, testsplit=testsplit, valsplit=valsplit, train_ratio=train_ratio, message=message, folder=folder, dump_folder=dump_folder, expname=expname)
 
 
         if split and not os.path.isfile(self.folder+self.cachename+"_processed.pkl"):
@@ -78,11 +138,11 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
                 pickle.dump(self.df, f, protocol=4)
 
 
-        if(self.type=="train" or self.type=="pool" or self.type=="train_only_labels"):
+        if(self.type=="train" or self.type=="pool" or self.type=="train_only_labels" or self.type=="al_train"):
             self.df = self.df[self.df["istrain"]==1]
         if(self.type=="test"):
             self.df = self.df[self.df["istrain"]==0]
-        if(self.type=="val" or self.type=="val_only_labels"):
+        if(self.type=="val" or self.type=="val_only_labels" or self.type=="al_val"):
             self.df = self.df[self.df["isval"]==1]
 
         print(self.type+" set size: ", len(self.df))
@@ -107,6 +167,25 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         #reset index
         self.df = self.df.reset_index(drop=True)
 
+    def define_labels(self):
+        self.label_mapper = [
+            ["SR","SB","ST","SA","AVBI"], #NSR (1st degree AV block is regarded as NSR)
+            ["AFIB","AFL","AFIBAFL","AFIB/AFL"], #AFIB/AFL
+            ["HAY","AVB II"], #AVB2/CHB
+            ["CHB"],
+            ["BIG"], #BIGEMINY
+            ["TRI"], #TRIGEMINY
+            ["AT","AR","AER"], #EAR
+            ["IVR","AIVR"], #IVR
+            ["JR","AJR","AVJR"], #JR
+            ["SVT","AVRT","AVNRT"], #SVT (not SVA: supraventricular arrhythmia is not a tachycardia, regarded as NSR)
+            ["VT"], #VT
+            ["WENCK"], #Wenckebach
+            ["NOISE"] #Noise
+        ]
+        #rhythms that have no class: these records can not be regarded as NSR when no other rhythm is present
+        self.excluded_rhythms = ["VFIB","VFLUT","PR","AAPR","AVPR"]
+        #NSR,AFIB,CHB,BIG,TRI,EAR,IVR,JR,SVT,VT,WENCK,NOISE
 
     def preprocess_ecg(self, ecg, fs):
 
@@ -152,8 +231,20 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         one_hot[label] = 1
         return one_hot
 
+    def get_noise_regions(self, data):
+        #prefer the manual annotations (type 3 is noise), fall back on model predictions for unannotated records
+        if data["status"] == "labelled" and len(data.get("annotations") or []) > 0:
+            return [ann for ann in data["annotations"] if ann["type"] == 3]
+
+        channels = {channel["name"]: channel["predictions"] for channel in data.get("predictions") or []}
+        for name in ["Prediction Single", "Prediction New", "Prediction Old"]:
+            if name in channels:
+                return [pred for pred in channels[name] if pred["type"] == 3]
+
+        return []
+
     def worker(self, data):
-        fs = 200 
+        fs = 200
 
         #monitor_memory()
         rawII = np.array(data["ecg"])[:,0]
@@ -161,6 +252,7 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
             rawII = self.preprocess_ecg_ecgfounder(rawII, fs) #ecgfounder model
         else:
             rawII = self.preprocess_ecg(rawII, fs)
+        signal_fs = len(rawII)/(data["offset"] - data["onset"])
 
         trimmedlen = np.floor(len(rawII)/self.size).astype(int)*self.size
         rawII = rawII[:trimmedlen]
@@ -176,10 +268,13 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
                     labels.append(k)
 
         if len(labels) == 0:
-            print("Warning: No label detected.", label)
-            return None
+            if any(l in self.excluded_rhythms for l in label):
+                print("Warning: Rhythm without class.", label)
+                return None
+            #no rhythm code (e.g. only PVC, PAC or a bundle branch block): regarded as NSR
+            labels.append(0)
 
-        labels = list(set(labels))
+        labels = sorted(set(labels))
 
         if not self.multiple_labels:
             if len(labels) > 1 and 0 in labels:
@@ -192,25 +287,11 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
             labels = [labels[0]]*7
             labels = np.array(labels)
 
-        if "predictions" not in data:
-            return None
-
-        predictionnames = [channel["name"] for channel in data["predictions"]]
-        if "Prediction Single" in predictionnames:
-            index = predictionnames.index("Prediction Single")
-        elif "Prediction New" in predictionnames:
-            index = predictionnames.index("Prediction New")
-        elif "Prediction Old" in predictionnames:
-            index = predictionnames.index("Prediction Old")
-        else:
-            print(predictionnames)
-            return None
-        predictions = data["predictions"][index]["predictions"]
-        noisepreds = [pred for pred in predictions if pred["type"] == 3]
+        #seconds to samples of the preprocessed signal (ResNet: 200 Hz, ECGFounder: 500 Hz)
         noise = np.zeros(len(rawII))
-        for pred in noisepreds:
-            onset = int(pred["start"]*fs)
-            offset = int(pred["end"]*fs)
+        for region in self.get_noise_regions(data):
+            onset = max(0, int(region["start"]*signal_fs)) #annotations can start slightly before 0 s
+            offset = int(region["end"]*signal_fs)
             noise[onset:offset] = 1
 
         # if np.sum(noise) > len(rawII)/3:
@@ -238,7 +319,7 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         else:
             one_hot_label = np.array(labels)
 
-        return {"xs":signal, "ys":one_hot_label, "records":records, "dbs":dbs, "ids":ids, "onsets":onsets, "label": one_hot_label, "sampling_probability": self.sampling_probablities[labels[0]]}       
+        return {"xs":signal, "ys":one_hot_label, "records":records, "dbs":dbs, "ids":ids, "onsets":onsets, "label": one_hot_label, "sampling_probability": self.sampling_probablities[labels[0]]}
 
     def random_balanced_split(self, train_ratio=0.5, trainrecords = None):
         print("Random balanced split calculation while accounting for patients with multiple records")
@@ -247,7 +328,8 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         print("Unique record names: ", uniquerecordnames)
 
         label_counts = [0]*13
-        main_labels = [[]]*len(label_counts)
+        main_labels = [[] for _ in label_counts]
+        rng = np.random.default_rng(self.split_seed)
         df_unique = self.df.drop_duplicates(subset='records', keep='first')
         for i in tqdm(range(len(df_unique))):
             labels = df_unique.iloc[i]["label"]
@@ -273,7 +355,9 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
         self.df["istrain"] = 0
         self.df["isval"] = 1
         for i in range(len(label_counts)):
-            trainrecords = np.random.choice(main_labels[i], int(label_counts[i]*train_ratio), replace=False)
+            if label_counts[i] == 0:
+                continue
+            trainrecords = rng.choice(main_labels[i], int(label_counts[i]*train_ratio), replace=False)
             alltrainrecords.extend(trainrecords)
             self.df.loc[self.df["records"].isin(trainrecords),"istrain"] = 1
             self.df.loc[self.df["records"].isin(trainrecords),"isval"] = 0
@@ -380,6 +464,88 @@ class MongoDBChunkGenerator(MongoDBDatasetGenerator):
 
         return {"xs":sig, "ys":lbl, "records":row["records"], "dbs":row["dbs"], "id":row["ids"]}
 
+class SegmentGenerator(MongoDBChunkGenerator):
+    """
+    ECGs selected by an active learning run with one multi-hot label vector per 10 s ECG: more than one rhythm can be
+    present. `corrections` is the json file written by review_labels.py, its labels replace those of the database.
+    """
+    class_names = ["NSR","AFIB/AFL","AVB_TYPE2","SUDDEN_BRADY","BIGEMINY","TRIGEMINY","EAR","IVR","JUNCTIONAL","SVT","VT","WENCKEBACH","NOISE"]
+
+    def __init__(self, corrections=None, **kwargs):
+        self.corrections = {}
+        if corrections is not None:
+            with open(corrections, "r") as f:
+                #only what influences the labels, so that editing a note does not lead to a new dataset
+                self.corrections = {k: {"labels": sorted(v["labels"]), "exclude": bool(v["exclude"])} for k, v in json.load(f).items()}
+        self.extra_config = {"segments": 1, "corrections": self.corrections}
+
+        super().__init__(multiple_labels=True, **kwargs)
+
+        if self.type == "al_train":
+            self.balance_sampling_probabilities()
+
+    def get_rhythms(self, codes):
+        """Returns the set of rhythm classes for the diagnosis codes of a record, None if there is no suitable class."""
+        labels = {k for k, mapped in enumerate(self.label_mapper) for code in codes if code in mapped and code != "AVBI"}
+        if len(labels) == 0:
+            if any(code in self.excluded_rhythms for code in codes):
+                return None
+            #1st degree AV block or no rhythm code at all: regarded as NSR
+            labels = {0}
+        return labels
+
+    def get_labels(self, data):
+        """Returns the sorted class indices of a record, None if the record can not be used."""
+        correction = self.corrections.get(str(data["_id"]))
+        if correction is not None:
+            if correction["exclude"] or len(correction["labels"]) == 0:
+                return None
+            return sorted(self.class_names.index(l) for l in correction["labels"])
+
+        labels = self.get_rhythms(data["diagnoses"])
+        if labels is None:
+            return None
+
+        #noise is present if it covers most of at least one of the 8 windows of 1.25 s
+        noise = np.zeros(SEGMENT_LENGTH)
+        for region in self.get_noise_regions(data):
+            noise[max(0, int(region["start"]*SEGMENT_FS)):max(0, int(region["end"]*SEGMENT_FS))] = 1
+        noisy = noise.reshape(8, -1).mean(1) > 0.5
+        if noisy.all():
+            return [12] #the rhythm can not be determined
+        if noisy.any():
+            labels.add(12)
+
+        return sorted(labels)
+
+    def worker(self, data):
+        labels = self.get_labels(data)
+        if labels is None:
+            print("Warning: Record excluded.", data["diagnoses"])
+            return None
+
+        ecg = np.array(data["ecg"])[:,0]
+        assert len(ecg) == SEGMENT_LENGTH and data["fs"] == SEGMENT_FS
+        one_hot_label = np.zeros(len(self.label_mapper), dtype=int)
+        one_hot_label[labels] = 1
+
+        return {"xs":normalise(ecg)[None], "ys":one_hot_label, "records":str(data["recordname"]), "dbs":data["database"], "ids":str(data["_id"]), "onsets":data["onset"], "label":one_hot_label, "sampling_probability":1}
+
+    def balance_sampling_probabilities(self):
+        """
+        Sampling by the square root of the class counts of this (training) split: a compromise between the natural
+        distribution and full balancing, which would repeat the few ECGs of the rarest classes too often. An ECG with
+        more than one label is sampled according to its rarest class.
+        """
+        labels = np.stack(list(self.df["ys"])) == 1
+        counts = labels.sum(0)
+        self.df["sampling_probability"] = 1/np.sqrt(np.where(labels, counts, np.inf).min(1))
+        print("Square root sampling, number of ECGs per class:", counts.tolist())
+
+    def load_augmented_case(self, idx):
+        sig, lbl, properties = self.load_case(idx)
+        return augment_ecg(sig[0], SEGMENT_FS)[None], lbl, properties
+
 class FromFolderGenerator(MongoDBDatasetGenerator):
     def __init__(self, detector="gt", cachenames=[""], split=False, type="train", source_folder="", multiple_labels=False, size=256, batch_size=16, augment=False, diagnoses=[], patientsplit=False, trainsplit=None, testsplit=None, valsplit=None, train_ratio=0.5, message="Preprocessing...", folder="./data/"):
         
@@ -429,9 +595,11 @@ class FromFolderGenerator(MongoDBDatasetGenerator):
     def process_json_labels(self):
 
         self.stanford_label_mapper = [
+            #same order as the training labels (MongoDBChunkGenerator.label_mapper)
             ["NSR"], #NSR
             ["AFIB", "AFL"], #AFIB/AFL
-            ["SUDDEN_BRADY", "AVB_TYPE2"], #AVB2/CHB
+            ["AVB_TYPE2"], #AVB2
+            ["SUDDEN_BRADY"], #CHB
             ["BIGEMINY"], #BIGEMINY
             ["TRIGEMINY"], #TRIGEMINY
             ["EAR"], #EAR
@@ -585,8 +753,11 @@ class MongoDataLoader(DataLoader):
                  do_sampling=False,
                  do_balanced=False,
                  multiple_labels=False,
-                 transforms=None):
-        super().__init__(data, batch_size, 1, None, True, False, True, None)
+                 transforms=None,
+                 infinite=True,
+                 augment=False):
+        #infinite=False: one full pass over the data, including the last incomplete batch
+        super().__init__(data, batch_size, 1, None, True, False, infinite, None)
 
         if do_balanced:
             self.indices = list(data.get_balanced_ids())
@@ -606,6 +777,7 @@ class MongoDataLoader(DataLoader):
         else:
             self.sampling_probabilities = None
         self.transforms = transforms
+        self.augment = augment
 
     def determine_shapes(self):
         data_shape = (self.batch_size, *self._data.get_data_shape())
@@ -616,13 +788,14 @@ class MongoDataLoader(DataLoader):
     def generate_train_batch(self):
         selected_keys = self.get_indices()
         # preallocate memory for data and seg
-        data_all = np.zeros(self.data_shape, dtype=np.float32)
-        lbl_all = np.zeros(self.lbl_shape, dtype=np.float32)
+        data_all = np.zeros((len(selected_keys), *self.data_shape[1:]), dtype=np.float32)
+        lbl_all = np.zeros((len(selected_keys), *self.lbl_shape[1:]), dtype=np.float32)
 
         for j, current_key in enumerate(selected_keys):
             # oversampling foreground will improve stability of model training, especially if many patches are empty
             # (Lung for example)
-            data, lbl, properties = self._data.load_case(current_key)
+            load = self._data.load_augmented_case if self.augment else self._data.load_case
+            data, lbl, properties = load(current_key)
 
             data_all[j] = data
             lbl_all[j] = lbl
