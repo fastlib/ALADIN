@@ -5,7 +5,7 @@ Noise:   per segment. N2 (unreadable) is noise, Clean and N1 (QRS complexes stil
 Rhythms: per window of 10 s, in segments of at least 10 s that are Clean or N1. A window has a rhythm label if the beats
          with that note cover at least 1 s, as in the Stanford dataset. AV block has no type and no beat notes: the label
          is that of the segment, and the highest of the three AV block outputs is used.
-The outputs of both leads are averaged. Segments shorter than 10 s are extended by mirroring and reported separately.
+The outputs of both leads are averaged. Segments shorter than 10 s are extended with zeros and reported separately.
 
 Run from the root of the repository: python benchmark/noise_holter.py --models ECGFounder ST-MEM
 """
@@ -60,10 +60,12 @@ def load_annotations(folder):
     return segments
 
 
-def preprocess(name, ecgs, tail=False):
+def preprocess(name, ecgs, tail=False, short="reflect"):
     """
     Preprocessed windows of 10 s for a model, [leads*windows, samples]. ecgs: [leads, samples] in mV at 200 Hz.
     tail: add a window at the end of the ECG if its length is not a multiple of 10 s.
+    short: how an ECG shorter than 10 s is extended, by mirroring ("reflect") or with zeros after filtering and scaling the
+    real signal ("zero"; the end is NaN here, which scale_window() turns into zeros).
     """
     assert np.isfinite(ecgs).all()
     network = MODELS[name][0]
@@ -73,7 +75,10 @@ def preprocess(name, ecgs, tail=False):
         ecgs = network.preprocess(ecgs)
     size = 10*fs
     if ecgs.shape[1] < size:
-        ecgs = np.pad(ecgs, ((0, 0), (0, size - ecgs.shape[1])), mode="reflect")
+        if short == "zero" and network is None:
+            return np.concatenate([prepare_segments(ecg, FS)[:, 0] for ecg in ecgs]).astype(np.float32) #appends the zeros itself
+        missing = ((0, 0), (0, size - ecgs.shape[1]))
+        ecgs = np.pad(ecgs, missing, mode="reflect") if short == "reflect" else np.pad(ecgs, missing, constant_values=np.nan)
     starts = list(range(0, ecgs.shape[1] - size + 1, size))
     if tail and ecgs.shape[1] - starts[-1] - size >= fs:
         starts.append(ecgs.shape[1] - size)
@@ -83,8 +88,8 @@ def preprocess(name, ecgs, tail=False):
     return windows.astype(np.float32)
 
 
-def make_windows(folder, name, record):
-    return preprocess(name, wfdb.rdrecord(join(folder, "segments", record)).p_signal.T)
+def make_windows(folder, name, short, record):
+    return preprocess(name, wfdb.rdrecord(join(folder, "segments", record)).p_signal.T, short=short)
 
 
 def load_network(name, results_folder, pretrained, device):
@@ -103,19 +108,27 @@ def predict_probabilities(name, net, windows, device):
         return torch.cat([torch.sigmoid(net(torch.from_numpy(windows[i:i+64, None]).to(device)).cpu().double()) for i in range(0, len(windows), 64)]).numpy()
 
 
-def predict_segments(name, folder, segments, results_folder, pretrained, device, chunk=256):
-    """Probabilities per window, averaged over the leads, in the order of the segments."""
+def stack_leads(p):
+    """[leads, windows, classes] -> [windows, 2, classes], NaN for a missing lead"""
+    out = np.full((p.shape[1], 2, p.shape[2]), np.nan)
+    out[:, :len(p)] = p.transpose(1, 0, 2)
+    return out
+
+
+def predict_segments(name, folder, segments, results_folder, pretrained, device, chunk=256, short="zero", per_lead=False):
+    """Probabilities per window, averaged over the leads, in the order of the segments. per_lead: [windows, 2, classes], NaN for a missing lead"""
     net = load_network(name, results_folder, pretrained, device)
     output = []
     with ProcessPoolExecutor(4) as pool:
         for i in range(0, len(segments), chunk):
             part = segments[i:i+chunk]
-            windows = list(pool.map(partial(make_windows, folder, name), [s["record"] for s in part], chunksize=16))
+            windows = list(pool.map(partial(make_windows, folder, name, short), [s["record"] for s in part], chunksize=16))
             p = predict_probabilities(name, net, np.concatenate(windows), device)
             first = 0
             for s, w in zip(part, windows):
                 assert len(w) == s["leads"]*s["windows"]
-                output.append(p[first:first+len(w)].reshape(s["leads"], s["windows"], -1).mean(0))
+                leads = p[first:first+len(w)].reshape(s["leads"], s["windows"], -1)
+                output.append(stack_leads(leads) if per_lead else leads.mean(0))
                 first += len(w)
             print(f"{name}: {i + len(part)} of {len(segments)} segments", flush=True)
     return np.concatenate(output)
@@ -182,6 +195,7 @@ if __name__ == "__main__":
     parser.add_argument("--pretrained", default="./new_weights/pretrained")
     parser.add_argument("--results-folder", default="./new_weights/stanford")
     parser.add_argument("--output-folder", default="./new_weights/noise_holter")
+    parser.add_argument("--per-lead", action="store_true", help="only save the probabilities per lead (probabilities_per_lead_*.npz), and check them against the averages")
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     maybe_mkdir_p(args.output_folder)
@@ -190,6 +204,11 @@ if __name__ == "__main__":
     records = np.array([s["record"] for s in segments])
     for name in args.models:
         cache = join(args.output_folder, f"probabilities_{name}.npz")
+        if args.per_lead:
+            p = predict_segments(name, args.folder, segments, args.results_folder, args.pretrained, device, per_lead=True)
+            print(f"CHECK {name}: largest difference with the saved average {np.abs(np.nanmean(p, 1) - np.load(cache)['p']).max():.1e}", flush=True)
+            np.savez(join(args.output_folder, f"probabilities_per_lead_{name}.npz"), p=p, records=records, classes=CLASSES)
+            continue
         if not isfile(cache):
             np.savez(cache, p=predict_segments(name, args.folder, segments, args.results_folder, args.pretrained, device), records=records, classes=CLASSES)
         saved = np.load(cache)

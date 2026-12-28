@@ -181,6 +181,11 @@ class ECGFM(nn.Module):
 
 
 def scale_window(x, scale):
+    real = np.isfinite(x)
+    if not real.all(): #end of a recording shorter than 10 s: zeros after the scaled signal
+        out = np.zeros_like(x)
+        out[real] = scale_window(x[real], scale)
+        return out
     if scale == "mV":
         return x
     #"fixed": standard deviation of a typical lead II (in mV), "standardised": standard deviation of 1

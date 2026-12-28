@@ -154,7 +154,7 @@ def other_models(folder, names, true):
     """Held out {model: (predictions, probabilities)} of train_stanford.py and finetune_stanford.py"""
     models = {}
     for name, file in {"ResNet": "results_70-30.json", "ECG-JEPA": "results_70-30_jepa.json", "ST-MEM": "results_70-30_stmem.json",
-                       "ECG-FM": "results_70-30_ecgfm.json", "ECGFounder": "ecgfounder_lr6e-4/results_70-30_ecgfounder.json"}.items():
+                       "ECG-FM": "results_70-30_ecgfm.json", "ECGFounder": "ecgfounder_lr6e-4/results_70-30_ecgfounder.json", "ViT-Tiny": "results_70-30_vit.json"}.items():
         if isfile(join(folder, file)):
             with open(join(folder, file)) as f:
                 saved = json.load(f)

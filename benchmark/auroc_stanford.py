@@ -16,10 +16,11 @@ from batchgenerators.utilities.file_and_folder_operations import isfile, join
 from finetune_stanford import JEPA, STMEM, ECGFM, ECGFounder, get_labels, predict
 from model import HannunNet
 from train_stanford import CLASSES, StanfordWindows, load_stanford
+from train_vit_stanford import ViTTiny
 
 #network, name of its files, subfolder of the results folder
 MODELS = {"ResNet": (None, "results_70-30.json", ""), "ECG-JEPA": (JEPA, "jepa", ""), "ECGFounder": (ECGFounder, "ecgfounder", "ecgfounder_lr6e-4"),
-          "ECG-FM": (ECGFM, "ecgfm", ""), "ST-MEM": (STMEM, "stmem", "")}
+          "ECG-FM": (ECGFM, "ecgfm", ""), "ST-MEM": (STMEM, "stmem", ""), "ViT-Tiny": (ViTTiny, "vit", "")}
 
 
 def auroc(scores, true):
